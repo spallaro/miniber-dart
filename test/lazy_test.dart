@@ -9,6 +9,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:miniber/miniber.dart';
+import 'package:test/test.dart';
 
 import 'support/check.dart';
 
@@ -38,9 +39,9 @@ void same(Object actual, Object expected) {
 // A SEQUENCE with an INTEGER and a SEQUENCE, whose INTEGER says it is longer than the data.
 const String brokenInside = '30 08 02 01 05 30 03 02 05 01';
 
-void run() {
+void main() {
   test('lazy: the nodes are those of decoding without the option', () {
-    final data = File.fromUri(Platform.script.resolve('data/SelfSigned.cer')).readAsBytesSync();
+    final data = File('test/data/SelfSigned.cer').readAsBytesSync();
     String line(Node n) => '${n.offset} ${n.tag} ${n.length} ${n.nodes?.length}';
     final whole = decode(data);
     final later = decode(data, options: DecodeOptions.lazy);
@@ -162,9 +163,4 @@ void run() {
     expect(ordered[0].nodes!.length, 2);
     expect(ordered[1].readInt(), 7);
   });
-}
-
-void main() {
-  run();
-  finish();
 }

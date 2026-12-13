@@ -106,7 +106,7 @@ A node doesn't change: `implicit(tag)`, `explicit(tag)`, `withContents(bytes)` a
 ## Tests
 
 ```
-dart run test/all.dart
+dart test
 ```
 
 ## License

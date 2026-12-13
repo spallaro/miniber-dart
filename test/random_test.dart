@@ -9,6 +9,7 @@ import 'dart:math';
 import 'dart:typed_data';
 
 import 'package:miniber/miniber.dart';
+import 'package:test/test.dart';
 
 import 'support/check.dart';
 
@@ -88,7 +89,7 @@ void _readAll(Nodes nodes) {
   }
 }
 
-void run() {
+void main() {
   test('random data: nodes or Asn1ParseException, and the nodes are written and read again', () {
     final random = Random(20261213);
     const options = [
@@ -130,9 +131,4 @@ void run() {
     }
     check(decoded > 20000, 'Only $decoded were decoded.');
   });
-}
-
-void main() {
-  run();
-  finish();
 }

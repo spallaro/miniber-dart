@@ -7,12 +7,13 @@
 import 'dart:io';
 
 import 'package:miniber/miniber.dart';
+import 'package:test/test.dart';
 
 import 'support/check.dart';
 
-final Uri _root = Platform.script.resolve('../');
+final Uri _root = Directory.current.uri;
 
-void run() {
+void main() {
   test('the program of the README runs, and prints what it says', () {
     final readme = File.fromUri(_root.resolve('README.md')).readAsStringSync();
     final start = readme.indexOf('```dart\n');
@@ -23,7 +24,7 @@ void run() {
     final file = File.fromUri(folder.uri.resolve('example.dart'))..writeAsStringSync(code);
     final result = Process.runSync(Platform.resolvedExecutable, [file.path],
         workingDirectory: Directory.fromUri(_root).path);
-    expect(result.exitCode, 0, '${result.stderr}');
+    expect(result.exitCode, 0, reason: '${result.stderr}');
     final lines = (result.stdout as String).replaceAll('\r\n', '\n').trim().split('\n');
     expect(lines, [
       '5',
@@ -45,9 +46,4 @@ void run() {
     check(DecodeOptions.requireDer != DecodeOptions.requireCer);
     expect(defaultMaxDepth, 64);
   });
-}
-
-void main() {
-  run();
-  finish();
 }

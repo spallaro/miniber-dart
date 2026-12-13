@@ -6,6 +6,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:miniber/miniber.dart';
+import 'package:test/test.dart';
 
 import 'support/check.dart';
 
@@ -13,7 +14,7 @@ Uint8List bytes(List<int> values) => Uint8List.fromList(values);
 
 bool _isA<T>(Object value) => value is T;
 
-void run() {
+void main() {
   test('decode: nothing to decode gives no nodes', () {
     expect(decode(Uint8List(0)).length, 0);
     expect(decode(Uint8List(0), options: DecodeOptions.requireDer).length, 0);
@@ -335,9 +336,4 @@ void run() {
     expectThrows<Asn1ParseException>(() => decode(cer, options: DecodeOptions.requireDer),
         'Not valid DER: lengths must use the definite form (10.1) (offset 0).');
   });
-}
-
-void main() {
-  run();
-  finish();
 }

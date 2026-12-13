@@ -10,10 +10,12 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:test/test.dart';
+
 import 'support/check.dart';
 import 'support/vectors.dart';
 
-final File vectorsFile = File.fromUri(Platform.script.resolve('data/NodeVectors.txt'));
+final File vectorsFile = File('test/data/NodeVectors.txt');
 
 void _same(String name, Outcome Function(List<String> lines) compare) {
   test(name, () {
@@ -23,11 +25,11 @@ void _same(String name, Outcome Function(List<String> lines) compare) {
       fail(difference);
     }
     check(outcome.count > 100, 'Only ${outcome.count} cases found.');
-    stdout.writeln('      ${outcome.count} cases');
+    printOnFailure('${outcome.count} cases');
   });
 }
 
-void run() {
+void main() {
   _same('decode: the same results as the .NET library', compareDecoding);
   _same('build: the same results as the .NET library', compareBuilding);
 
@@ -37,24 +39,18 @@ void run() {
     if (difference != null) {
       fail(difference);
     }
-    expect(outcome.count, 10, 'the cases the .NET library finds another error in');
+    expect(outcome.count, 10, reason: 'the cases the .NET library finds another error in');
   });
 
   // The file is a copy of the one of the .NET library: when that one is beside this package,
   // the two are the same.
   test('the cases are those of the .NET library', () {
-    final original = File.fromUri(
-        Platform.script.resolve('../../MiniBer/MiniBer.UnitTests/TestData/NodeVectors.txt'));
+    final original = File('../MiniBer/MiniBer.UnitTests/TestData/NodeVectors.txt');
     if (!original.existsSync()) {
-      stdout.writeln('      skipped: ${original.path} is not there');
+      markTestSkipped('${original.path} is not there');
       return;
     }
     String normal(File file) => file.readAsStringSync(encoding: latin1).replaceAll('\r\n', '\n');
     check(normal(original) == normal(vectorsFile), 'test/data/NodeVectors.txt is not up to date.');
   });
-}
-
-void main() {
-  run();
-  finish();
 }
