@@ -3,7 +3,7 @@
 // Please see LICENSE for more details.
 
 // Data and modules changed at random: whatever they are, the library gives a value or says what
-// is wrong with its own errors, and a value that was decoded is written again.
+// is wrong with its own errors, and a value that was decoded is written again, as JSON and XML too.
 
 import 'dart:io';
 import 'dart:math';
@@ -44,6 +44,64 @@ const _options = [
   DecodeOptions.requireCer,
 ];
 
+/// The value as JSON and as XML, each read again: a value, or the errors of the library.
+List<(bool, String)> _texts(Asn1Schema schema, Asn1Element element) {
+  final texts = <(bool, String)>[];
+  for (final json in [true, false]) {
+    for (final indented in [false, true]) {
+      final String text;
+      try {
+        text = json
+            ? schema.elementToJson(element, indented: indented)
+            : schema.elementToXml(element, indented: indented);
+      } on ArgumentError {
+        // A character that XML can't have.
+        continue;
+      } on Asn1ParseException {
+        // Contents that were not checked when decoding, and are not a value: a REAL, a time.
+        continue;
+      }
+      texts.add((json, text));
+      _read(schema, element.type, json, text, DecodeOptions.none);
+    }
+  }
+  return texts;
+}
+
+/// Reads a text as a value of the type. Returns whether it was one.
+bool _read(Asn1Schema schema, Asn1Type type, bool json, String text, DecodeOptions options) {
+  try {
+    final element = json
+        ? schema.fromJson(text, type, options: options)
+        : schema.fromXml(text, type, options: options);
+    element.toString();
+    schema.encodeElement(element);
+    return true;
+  } on Asn1ParseException {
+    return false;
+  }
+}
+
+const _letters = '{}[]",:<>/&;#x0123456789-+.eE \n\\tfnAaTNI';
+
+String _changedText(String text, Random random) {
+  var out = text;
+  final changes = 1 + random.nextInt(2);
+  for (var i = 0; i < changes && out.isNotEmpty; i++) {
+    final at = random.nextInt(out.length);
+    final letter = _letters[random.nextInt(_letters.length)];
+    final end = min(out.length, at + 1 + random.nextInt(12));
+    out = switch (random.nextInt(5)) {
+      0 => out.substring(0, at) + out.substring(at + 1),
+      1 => out.substring(0, at) + letter + out.substring(at + 1),
+      2 => out.substring(0, at) + letter + out.substring(at),
+      3 => out.substring(0, end) + out.substring(at, end) + out.substring(end),
+      _ => out.substring(0, at) + out.substring(end),
+    };
+  }
+  return out;
+}
+
 /// Decodes, reads all of the value as text and writes it again. Returns whether it was a value.
 bool _try(Asn1Schema schema, Asn1Type type, Uint8List data, DecodeOptions options) {
   final Asn1Element element;
@@ -53,6 +111,7 @@ bool _try(Asn1Schema schema, Asn1Type type, Uint8List data, DecodeOptions option
     return false;
   }
   element.toString();
+  _texts(schema, element);
   for (final rules in EncodingRules.values) {
     final Uint8List written;
     try {
@@ -96,6 +155,39 @@ void main() {
       final (schema, type, data) = cases[i % cases.length];
       final changed = _changed(data, random);
       if (_try(schema, type, changed, _options[random.nextInt(_options.length)])) {
+        values++;
+      }
+    }
+    expect(values, greaterThan(count ~/ 100), reason: 'too few changes leave a value');
+  });
+
+  test('JSON and XML changed at random: a value, or Asn1ParseException', () {
+    final old = Asn1Schema.parse(sources.modules('Asn1Modules'));
+    final schema = Asn1Schema.parse([
+      for (final folder in ['Rfc5911', 'Rfc5912', 'Rfc6268'])
+        ...sources.modules('Asn1Modules/$folder')
+    ]);
+    final seeds = <(Asn1Schema, Asn1Type, bool, String)>[];
+    for (final (schema, name, file) in [
+      (old, 'PKIX1Explicit88.Certificate', 'SelfSigned.cer'),
+      (schema, 'PKIX1Explicit-2009.Certificate', 'SelfSigned.cer'),
+      (schema, 'CryptographicMessageSyntax-2010.ContentInfo', 'SignedCms.der'),
+    ]) {
+      final element = schema.decode(sources.data(file), name);
+      final texts = _texts(schema, element);
+      expect(texts, hasLength(4));
+      for (final (json, text) in texts) {
+        expect(_read(schema, element.type, json, text, DecodeOptions.none), isTrue);
+        seeds.add((schema, element.type, json, text));
+      }
+    }
+    final random = Random(1312);
+    var values = 0;
+    final count = _count(3000);
+    for (var i = 0; i < count; i++) {
+      final (schema, type, json, text) = seeds[i % seeds.length];
+      final options = random.nextBool() ? DecodeOptions.none : DecodeOptions.checkConstraints;
+      if (_read(schema, type, json, _changedText(text, random), options)) {
         values++;
       }
     }

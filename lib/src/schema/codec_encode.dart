@@ -43,12 +43,8 @@ Node _rawNode(Object? value, String path, String why) {
     return value;
   }
   if (value is Uint8List) {
-    final Nodes nodes;
-    try {
-      nodes = tree.decode(value);
-    } on Asn1ParseException catch (ex) {
-      throw ArgumentError('$path: the bytes are not an encoded value: ${ex.message}');
-    }
+    // Bytes that are not an encoding are an Asn1ParseException, as when they are decoded.
+    final nodes = tree.decode(value);
     if (nodes.length != 1) {
       throw ArgumentError('$path: the bytes must hold exactly one encoded value.');
     }

@@ -1,0 +1,884 @@
+// © 2026 Sebastiano Pallaro
+// Released under the terms of MIT license.
+// Please see LICENSE for more details.
+
+part of '../schema.dart';
+
+// XML for the basic XML Encoding Rules (X.693, BASIC-XER).
+
+// ---------------------------------------------------------------
+// A reader of XML: elements and text. No DTD, no entities but the five of XML and the character
+// references: the text is not trusted. Attributes, comments and processing instructions are
+// skipped.
+// ---------------------------------------------------------------
+
+final class _XmlElement {
+  /// [name] is without the prefix of a namespace.
+  _XmlElement(this.name, this.line, this.position);
+
+  final String name;
+  final int line;
+  final int position;
+
+  /// Elements and text, in their order: each is an [_XmlElement] or a [String].
+  final List<Object> children = [];
+
+  bool get hasElements => children.any((c) => c is _XmlElement);
+
+  Iterable<_XmlElement> get elements => children.whereType<_XmlElement>();
+
+  /// The text in the element and in the elements inside it.
+  String get value {
+    final text = StringBuffer();
+    final pending = <Object>[this];
+    while (pending.isNotEmpty) {
+      final next = pending.removeLast();
+      if (next is _XmlElement) {
+        pending.addAll(next.children.reversed);
+      } else {
+        text.write(next);
+      }
+    }
+    return text.toString();
+  }
+}
+
+bool _isNameStart(int code) =>
+    code >= 0x41 && code <= 0x5a ||
+    code >= 0x61 && code <= 0x7a ||
+    code == 0x5f ||
+    code == 0x3a ||
+    code >= 0x80;
+
+bool _isNameChar(int code) =>
+    _isNameStart(code) || code >= 0x30 && code <= 0x39 || code == 0x2d || code == 0x2e;
+
+bool _isXmlSpace(int code) => code == 0x20 || code == 0x09 || code == 0x0a || code == 0x0d;
+
+final class _XmlReader {
+  _XmlReader(this._xml) {
+    for (var i = 0; i < _xml.length; i++) {
+      final c = _xml.codeUnitAt(i);
+      if (c == 0x0a || c == 0x0d && _unit(i + 1) != 0x0a) {
+        _lineStarts.add(i + 1);
+      }
+    }
+  }
+
+  final String _xml;
+  final List<int> _lineStarts = [0];
+  int _pos = 0;
+
+  /// The code unit at a position; -1 after the end.
+  int _unit(int index) => index < _xml.length ? _xml.codeUnitAt(index) : -1;
+
+  String _char(int index) => index < _xml.length ? _xml[index] : '';
+
+  Asn1ParseException _error(String message, [int? at]) {
+    final (line, position) = _where(at ?? _pos);
+    return Asn1ParseException('Invalid XML: $message (line $line, position $position).');
+  }
+
+  (int, int) _where(int offset) {
+    var low = 0;
+    var high = _lineStarts.length - 1;
+    while (low < high) {
+      final middle = (low + high + 1) >> 1;
+      if (_lineStarts[middle] <= offset) {
+        low = middle;
+      } else {
+        high = middle - 1;
+      }
+    }
+    return (low + 1, offset - _lineStarts[low] + 1);
+  }
+
+  void _skipSpace() {
+    while (_pos < _xml.length && _isXmlSpace(_xml.codeUnitAt(_pos))) {
+      _pos++;
+    }
+  }
+
+  String _skipTo(String end, String what) {
+    final at = _xml.indexOf(end, _pos);
+    if (at < 0) {
+      throw _error('$what not closed');
+    }
+    final text = _xml.substring(_pos, at);
+    _pos = at + end.length;
+    return text;
+  }
+
+  /// Comments, processing instructions and white space, outside the root element.
+  void _misc() {
+    for (;;) {
+      _skipSpace();
+      if (_xml.startsWith('<!--', _pos)) {
+        _pos += 4;
+        _skipTo('-->', 'comment');
+      } else if (_xml.startsWith('<?', _pos)) {
+        _pos += 2;
+        _skipTo('?>', 'processing instruction');
+      } else {
+        return;
+      }
+    }
+  }
+
+  String _name() {
+    final start = _pos;
+    if (_pos >= _xml.length || !_isNameStart(_xml.codeUnitAt(_pos))) {
+      throw _error('a name expected');
+    }
+    while (_pos < _xml.length && _isNameChar(_xml.codeUnitAt(_pos))) {
+      _pos++;
+    }
+    return _xml.substring(start, _pos);
+  }
+
+  _XmlElement parse() {
+    _misc();
+    if (_xml.startsWith('<!DOCTYPE', _pos)) {
+      throw _error('a DTD is not allowed');
+    }
+    if (_pos + 1 >= _xml.length || _xml[_pos] != '<' || !_isNameStart(_xml.codeUnitAt(_pos + 1))) {
+      throw _error('an element expected');
+    }
+    _XmlElement? root;
+    final open = <({_XmlElement element, String qualified})>[];
+    final text = StringBuffer();
+    void flush() {
+      if (text.isNotEmpty) {
+        open.last.element.children.add(text.toString());
+        text.clear();
+      }
+    }
+
+    do {
+      if (_pos >= _xml.length) {
+        throw _error('element <${_unquoted(open.last.qualified)}> not closed');
+      }
+      final c = _xml.codeUnitAt(_pos);
+      if (c != 0x3c) {
+        if (c == 0x26) {
+          text.write(_reference());
+        } else if (c == 0x0d) {
+          // XML 2.11: a line break is one line feed.
+          text.write('\n');
+          _pos += _unit(_pos + 1) == 0x0a ? 2 : 1;
+        } else if (c < 0x20 && c != 0x09 && c != 0x0a || c == 0xfffe || c == 0xffff) {
+          throw _error('character not allowed');
+        } else {
+          text.writeCharCode(c);
+          _pos++;
+        }
+        continue;
+      }
+      if (_xml.startsWith('<!--', _pos)) {
+        _pos += 4;
+        _skipTo('-->', 'comment');
+      } else if (_xml.startsWith('<![CDATA[', _pos)) {
+        _pos += 9;
+        text.write(_skipTo(']]>', 'CDATA section').replaceAll('\r\n', '\n').replaceAll('\r', '\n'));
+      } else if (_xml.startsWith('<?', _pos)) {
+        _pos += 2;
+        _skipTo('?>', 'processing instruction');
+      } else if (_xml.startsWith('</', _pos)) {
+        final at = _pos;
+        _pos += 2;
+        final qualified = _name();
+        _skipSpace();
+        if (_char(_pos) != '>') {
+          throw _error('">" expected');
+        }
+        _pos++;
+        final top = open.last;
+        if (qualified != top.qualified) {
+          throw _error(
+              '</${_unquoted(top.qualified)}> expected, found </${_unquoted(qualified)}>', at);
+        }
+        flush();
+        open.removeLast();
+      } else {
+        _pos++;
+        final (line, position) = _where(_pos);
+        final qualified = _name();
+        final element =
+            _XmlElement(qualified.substring(qualified.lastIndexOf(':') + 1), line, position);
+        final empty = _attributes();
+        if (root == null) {
+          root = element;
+        } else {
+          flush();
+          open.last.element.children.add(element);
+        }
+        if (!empty) {
+          open.add((element: element, qualified: qualified));
+        }
+      }
+    } while (open.isNotEmpty);
+    _misc();
+    if (_pos < _xml.length) {
+      throw _error('text after the element');
+    }
+    return root!;
+  }
+
+  /// The attributes of a start tag, skipped, up to its end. True if the tag is of an empty
+  /// element.
+  bool _attributes() {
+    for (;;) {
+      final before = _pos;
+      _skipSpace();
+      if (_xml.startsWith('/>', _pos)) {
+        _pos += 2;
+        return true;
+      }
+      if (_char(_pos) == '>') {
+        _pos++;
+        return false;
+      }
+      if (_pos == before) {
+        throw _error('white space, ">" or "/>" expected');
+      }
+      _name();
+      _skipSpace();
+      if (_char(_pos) != '=') {
+        throw _error('"=" expected');
+      }
+      _pos++;
+      _skipSpace();
+      final quote = _char(_pos);
+      if (quote != '"' && quote != "'") {
+        throw _error('a quoted value expected');
+      }
+      final end = _xml.indexOf(quote, _pos + 1);
+      if (end < 0 || _xml.substring(_pos + 1, end).contains('<')) {
+        throw _error('attribute value not closed');
+      }
+      _pos = end + 1;
+    }
+  }
+
+  /// "&name;", "&#n;" or "&#xn;".
+  String _reference() {
+    final end = _xml.indexOf(';', _pos);
+    final name = end < 0 || end - _pos > 12 ? '' : _xml.substring(_pos + 1, end);
+    String? text;
+    switch (name) {
+      case 'amp':
+        text = '&';
+      case 'lt':
+        text = '<';
+      case 'gt':
+        text = '>';
+      case 'quot':
+        text = '"';
+      case 'apos':
+        text = "'";
+      default:
+        final hex = name.startsWith('#x');
+        final digits = name.startsWith('#') ? name.substring(hex ? 2 : 1) : '';
+        var code = digits.isEmpty ? -1 : 0;
+        for (var i = 0; i < digits.length && code >= 0; i++) {
+          final digit = _tryNumber(digits, i, 1, hex ? 16 : 10);
+          code = digit == null ? -1 : code * (hex ? 16 : 10) + digit;
+        }
+        final allowed = code == 0x09 ||
+            code == 0x0a ||
+            code == 0x0d ||
+            code >= 0x20 && code <= 0xd7ff ||
+            code >= 0xe000 && code <= 0xfffd ||
+            code >= 0x10000 && code <= 0x10ffff;
+        if (allowed) {
+          text = String.fromCharCode(code);
+        }
+    }
+    if (text == null) {
+      throw _error('reference not allowed');
+    }
+    _pos = end + 1;
+    return text;
+  }
+}
+
+_XmlElement _parseXml(String xml) => _XmlReader(xml).parse();
+
+// ---------------------------------------------------------------
+// Names.
+// ---------------------------------------------------------------
+
+/// The element name of a component: its name. The one component of a type that has none (1988)
+/// can't be an element without a name: it is named after its type, as a value that stands alone.
+String _xmlNameOfNamed(String name, Asn1Type type) => name.isNotEmpty ? name : _xmlNameOf(type);
+
+/// The element name of a type (X.693 8.1 and X.680 table 5): the name of the type it is or
+/// refers to, or the name of the built-in type, with an underscore for the space.
+String _xmlNameOf(Asn1Type type) {
+  final own = type.name;
+  if (own != null) {
+    return own;
+  }
+  final targetName = type.target?.name;
+  if (type.kind == Asn1TypeKind.reference && type.referenceName != null && targetName != null) {
+    return targetName;
+  }
+  final t = type.kind == Asn1TypeKind.reference ? type.resolve() ?? type : type;
+  switch (t.kind) {
+    case Asn1TypeKind.boolean:
+      return 'BOOLEAN';
+    case Asn1TypeKind.integer:
+      return 'INTEGER';
+    case Asn1TypeKind.enumerated:
+      return 'ENUMERATED';
+    case Asn1TypeKind.real:
+      return 'REAL';
+    case Asn1TypeKind.asn1Null:
+      return 'NULL';
+    case Asn1TypeKind.bitString:
+      return 'BIT_STRING';
+    case Asn1TypeKind.octetString:
+      return 'OCTET_STRING';
+    case Asn1TypeKind.objectIdentifier:
+      return 'OBJECT_IDENTIFIER';
+    case Asn1TypeKind.relativeOid:
+      return 'RELATIVE_OID';
+    case Asn1TypeKind.sequence:
+      return 'SEQUENCE';
+    case Asn1TypeKind.set:
+      return 'SET';
+    case Asn1TypeKind.sequenceOf:
+      return 'SEQUENCE_OF';
+    case Asn1TypeKind.setOf:
+      return 'SET_OF';
+    case Asn1TypeKind.choice:
+      return 'CHOICE';
+    case Asn1TypeKind.characterString || Asn1TypeKind.time:
+      return switch (t.universalType) {
+        UniversalTypes.utf8String => 'UTF8String',
+        UniversalTypes.bmpString => 'BMPString',
+        UniversalTypes.utcTime => 'UTCTime',
+        UniversalTypes.date => 'DATE',
+        UniversalTypes.timeOfDay => 'TIME_OF_DAY',
+        UniversalTypes.dateTime => 'DATE_TIME',
+        UniversalTypes.duration => 'DURATION',
+        UniversalTypes.time => 'TIME',
+        null => 'STRING',
+        final other => other.label,
+      };
+    case Asn1TypeKind.any:
+      return 'ANY';
+    default:
+      return 'OPEN_TYPE';
+  }
+}
+
+/// X.693 8.3.2: in a SEQUENCE OF or SET OF, a BOOLEAN, an ENUMERATED, a NULL and a CHOICE have
+/// no element of their own: their value already is one (true, an item, NULL, the alternative).
+bool _itemIsItsOwnElement(Asn1Type? itemType) {
+  final kind = itemType?.resolve()?.kind;
+  return kind == Asn1TypeKind.boolean ||
+      kind == Asn1TypeKind.enumerated ||
+      kind == Asn1TypeKind.asn1Null ||
+      kind == Asn1TypeKind.choice;
+}
+
+// ---------------------------------------------------------------
+// Writer.
+// ---------------------------------------------------------------
+
+String _xmlText(String text) {
+  final out = StringBuffer();
+  for (var i = 0; i < text.length; i++) {
+    final code = text.codeUnitAt(i);
+    switch (code) {
+      case 0x26:
+        out.write('&amp;');
+      case 0x3c:
+        out.write('&lt;');
+      case 0x3e:
+        out.write('&gt;');
+      case 0x0d:
+        // Kept as it is by a reader only if written this way.
+        out.write('&#13;');
+      default:
+        if (code < 0x20 && code != 0x09 && code != 0x0a || code == 0xfffe || code == 0xffff) {
+          throw ArgumentError(
+              "Character U+${code.toRadixString(16).toUpperCase().padLeft(4, '0')} can't be "
+              'written in XML.');
+        }
+        out.writeCharCode(code);
+    }
+  }
+  return out.toString();
+}
+
+String _indent(bool indented, int level) => indented ? '\n${' ' * (level * 2)}' : '';
+
+/// `<name>value</name>`, or `<name/>` for a value without contents.
+String _writeXmlElement(String name, Asn1Element e, bool indented, int level) {
+  final (contents, nested) = _writeXmlValue(e, indented, level + 1);
+  if (contents.isEmpty) {
+    return '<$name/>';
+  }
+  return '<$name>$contents${nested ? _indent(indented, level) : ''}</$name>';
+}
+
+/// The contents of an element, and whether they are elements on lines of their own.
+(String, bool) _writeXmlValue(Asn1Element e, bool indented, int level) {
+  switch (e.kind) {
+    case Asn1TypeKind.sequence || Asn1TypeKind.set:
+      final out = StringBuffer();
+      var any = false;
+      for (final field in e.fields) {
+        if (field.isDefault) {
+          continue;
+        }
+        out
+          ..write(_indent(indented, level))
+          ..write(
+              _writeXmlElement(_xmlNameOfNamed(field.name, field.type), field, indented, level));
+        any = true;
+      }
+      return (out.toString(), any);
+    case Asn1TypeKind.sequenceOf || Asn1TypeKind.setOf:
+      final list = e.definition;
+      final own = _itemIsItsOwnElement(list?.elementType);
+      final itemName = list?.elementName;
+      final out = StringBuffer();
+      for (final item in e.items) {
+        // The alternative of a CHOICE starts its own line.
+        if (!(own && item.kind == Asn1TypeKind.choice)) {
+          out.write(_indent(indented, level));
+        }
+        if (own && item.kind == Asn1TypeKind.asn1Null) {
+          out.write('<NULL/>'); // alone, a NULL has no contents to stand for it
+        } else if (own) {
+          out.write(_writeXmlValue(item, indented, level).$1);
+        } else {
+          out.write(_writeXmlElement(itemName ?? _xmlNameOf(item.type), item, indented, level));
+        }
+      }
+      return (out.toString(), e.items.isNotEmpty);
+    case Asn1TypeKind.boolean:
+      return (e.boolean ? '<true/>' : '<false/>', false);
+    case Asn1TypeKind.integer || Asn1TypeKind.enumerated:
+      // A named number or an item, as an empty element (X.680 19.9); any other value as a
+      // number.
+      final named = e.namedValue;
+      return (named != null ? '<$named/>' : e.integer.toString(), false);
+    case Asn1TypeKind.asn1Null:
+      return ('', false);
+    case Asn1TypeKind.real:
+      final real = e.real;
+      if (real.isNaN) {
+        return ('<NOT-A-NUMBER/>', false);
+      }
+      if (real == double.infinity) {
+        return ('<PLUS-INFINITY/>', false);
+      }
+      if (real == double.negativeInfinity) {
+        return ('<MINUS-INFINITY/>', false);
+      }
+      return (real == 0 && real.isNegative ? '-0' : _realText(real), false);
+    case Asn1TypeKind.bitString:
+      return (e.bits.toString(), false);
+    case Asn1TypeKind.objectIdentifier || Asn1TypeKind.relativeOid:
+      return (e.objectIdentifier, false);
+    case Asn1TypeKind.characterString || Asn1TypeKind.time:
+      return (_xmlText(e.text), false);
+    default:
+      break;
+  }
+  final choice = e.choice;
+  final chosen = e.chosen;
+  final defined = e.definedValue;
+  if (e.kind == Asn1TypeKind.choice && choice != null && chosen != null) {
+    return (
+      _indent(indented, level) +
+          _writeXmlElement(_xmlNameOfNamed(choice, chosen.type), chosen, indented, level),
+      true
+    );
+  }
+  if (e.kind == Asn1TypeKind.octetString && defined == null) {
+    return (_compactHex(e.bytes), false);
+  }
+  if ((e.kind == Asn1TypeKind.octetString ||
+          e.kind == Asn1TypeKind.any ||
+          e.kind == Asn1TypeKind.openType) &&
+      defined != null) {
+    // OCTET STRING (CONTAINING Type), and an ANY or open type whose type was found: the value,
+    // as an element.
+    return (
+      _indent(indented, level) +
+          _writeXmlElement(_xmlNameOf(defined.type), defined, indented, level),
+      true
+    );
+  }
+  // No type to write it with: the BER encoding of the value, as hexadecimal digits.
+  final node = _untypedNode(e);
+  return (node == null ? '' : _compactHex(tree.encode([node], EncodingRules.ber)), false);
+}
+
+// ---------------------------------------------------------------
+// From XML to the values encode takes.
+// ---------------------------------------------------------------
+
+Asn1ParseException _xmlError(_XmlElement at, String path, String message) =>
+    Asn1ParseException('$path: $message (line ${at.line}, position ${at.position}).');
+
+String _trimSpace(String text) {
+  var start = 0;
+  var end = text.length;
+  while (start < end && _isWhiteSpace(text[start])) {
+    start++;
+  }
+  while (end > start && _isWhiteSpace(text[end - 1])) {
+    end--;
+  }
+  return text.substring(start, end);
+}
+
+/// The text of an element that holds no elements, without the white space around it.
+String _xmlTextOf(_XmlElement element, String path, String what) {
+  if (element.hasElements) {
+    throw _xmlError(element, path, '$what expected, found elements');
+  }
+  return _trimSpace(element.value);
+}
+
+/// The single element inside an element, or null if it holds only text.
+_XmlElement? _onlyChild(_XmlElement element, String path) {
+  _XmlElement? only;
+  for (final child in element.elements) {
+    if (only != null) {
+      throw _xmlError(child, path, 'one element expected, found more');
+    }
+    only = child;
+  }
+  if (only != null && element.children.any((c) => c is String && _trimSpace(c).isNotEmpty)) {
+    throw _xmlError(element, path, 'an element or text expected, found both');
+  }
+  return only;
+}
+
+Uint8List _xmlHex(_XmlElement element, String path) {
+  final text = _xmlTextOf(element, path, 'hexadecimal digits');
+  final hex = StringBuffer();
+  for (var i = 0; i < text.length; i++) {
+    if (!_isWhiteSpace(text[i])) {
+      hex.write(text[i]);
+    }
+  }
+  final digits = hex.toString();
+  if (digits.length.isOdd) {
+    throw _xmlError(element, path, 'an even number of hexadecimal digits expected');
+  }
+  final bytes = Uint8List(digits.length ~/ 2);
+  for (var i = 0; i < bytes.length; i++) {
+    final octet = _tryNumber(digits, i * 2, 2, 16);
+    if (octet == null) {
+      throw _xmlError(element, path, 'hexadecimal digits expected');
+    }
+    bytes[i] = octet;
+  }
+  return bytes;
+}
+
+int _digitsFrom(String text, int start) {
+  var pos = start;
+  while (_isDigitAt(text, pos)) {
+    pos++;
+  }
+  return pos;
+}
+
+BigInt _xmlInteger(_XmlElement element, String text, String path) {
+  // At most 4096 digits: parsing is not linear.
+  final start = text.startsWith('-') || text.startsWith('+') ? 1 : 0;
+  if (text.isEmpty ||
+      text.length > 4096 ||
+      start == text.length ||
+      _digitsFrom(text, start) != text.length) {
+    throw _xmlError(element, path, 'an integer expected');
+  }
+  return BigInt.parse(text);
+}
+
+/// A number as .NET reads one: a sign, digits with a point, an exponent. Null if it is not one.
+double? _xmlNumber(String text) {
+  if (text == 'Infinity' || text == '+Infinity') {
+    return double.infinity;
+  }
+  if (text == '-Infinity') {
+    return double.negativeInfinity;
+  }
+  String at(int index) => index < text.length ? text[index] : '';
+  var pos = text.startsWith('-') || text.startsWith('+') ? 1 : 0;
+  final whole = _digitsFrom(text, pos);
+  var digits = whole - pos;
+  pos = whole;
+  if (at(pos) == '.') {
+    final fraction = _digitsFrom(text, pos + 1);
+    digits += fraction - pos - 1;
+    pos = fraction;
+  }
+  if (digits == 0) {
+    return null;
+  }
+  if (at(pos) == 'e' || at(pos) == 'E') {
+    pos++;
+    if (at(pos) == '-' || at(pos) == '+') {
+      pos++;
+    }
+    final exponent = _digitsFrom(text, pos);
+    if (exponent == pos) {
+      return null;
+    }
+    pos = exponent;
+  }
+  if (pos != text.length) {
+    return null;
+  }
+  // Forms Dart doesn't take as they are: "+1", "1.", ".5".
+  var plain = text.startsWith('+') ? text.substring(1) : text;
+  plain = plain.replaceFirst(RegExp(r'\.(?=[eE]|$)'), '');
+  return double.tryParse(plain);
+}
+
+final class _XmlToValues {
+  // The SEQUENCE and SET values being read, the innermost last, each with the components read
+  // so far.
+  final List<_BuildFrame> _reading = [];
+
+  /// The value encode takes for the type, from the contents of its element.
+  Object? read(_XmlElement element, Asn1Type position, String path, int depth) {
+    if (depth > _maxTextDepth) {
+      throw _xmlError(element, path, 'more than $_maxTextDepth levels of nesting');
+    }
+    Asn1Type? t = position;
+    for (var guard = 0; t != null && t.kind == Asn1TypeKind.reference; guard++) {
+      if (guard > 1000) {
+        throw Asn1ParseException('$path: references loop.');
+      }
+      t = t.target;
+    }
+    switch (t?.kind) {
+      case Asn1TypeKind.sequence || Asn1TypeKind.set:
+        return _fields(element, t!, path, depth);
+      case Asn1TypeKind.sequenceOf || Asn1TypeKind.setOf:
+        final elementType = t!.elementType!;
+        final own = _itemIsItsOwnElement(elementType);
+        final items = <Object?>[];
+        for (final child in element.elements) {
+          final itemPath = '$path[${items.length}]';
+          items.add(own
+              ? _item(child, elementType, itemPath, depth + 1)
+              : read(child, elementType, itemPath, depth + 1));
+        }
+        return items;
+      case Asn1TypeKind.choice:
+        final chosen = _onlyChild(element, path);
+        if (chosen == null) {
+          throw _xmlError(element, path, 'the element of an alternative expected');
+        }
+        return _item(chosen, t!, path, depth);
+      case Asn1TypeKind.boolean:
+        // <true/> and <false/>; the text "true" and "false" of later editions is read too.
+        final word = _onlyChild(element, path)?.name ?? _trimSpace(element.value);
+        if (word == 'true' || word == '1') {
+          return true;
+        }
+        if (word == 'false' || word == '0') {
+          return false;
+        }
+        throw _xmlError(element, path, '<true/> or <false/> expected');
+      case Asn1TypeKind.integer:
+        // A number, or the name of a named number as an empty element.
+        final named = _onlyChild(element, path);
+        return named != null ? named.name : _xmlInteger(element, _trimSpace(element.value), path);
+      case Asn1TypeKind.enumerated:
+        // The item as an empty element, or as text; a number for an item of a later version.
+        final item = _onlyChild(element, path)?.name ?? _trimSpace(element.value);
+        return item.isNotEmpty && (_isDigit(item[0]) || item.startsWith('-'))
+            ? _xmlInteger(element, item, path)
+            : item;
+      case Asn1TypeKind.asn1Null:
+        // Empty; <NULL/> inside it is read too.
+        if (_trimSpace(element.value).isNotEmpty || element.elements.any((c) => c.name != 'NULL')) {
+          throw _xmlError(element, path, 'an empty element expected');
+        }
+        return null;
+      case Asn1TypeKind.real:
+        final real = _onlyChild(element, path)?.name ?? _trimSpace(element.value);
+        switch (real) {
+          case 'PLUS-INFINITY' || 'INF':
+            return double.infinity;
+          case 'MINUS-INFINITY' || '-INF':
+            return double.negativeInfinity;
+          case 'NOT-A-NUMBER' || 'NaN':
+            return double.nan;
+          case '-0':
+            return -0.0;
+        }
+        final number = real.length <= 400 ? _xmlNumber(real) : null;
+        if (number == null) {
+          throw _xmlError(element, path, 'a number expected');
+        }
+        return number;
+      case Asn1TypeKind.bitString:
+        if (element.hasElements) {
+          // Named bits, as empty elements: the bits that are set.
+          return [for (final c in element.elements) c.name];
+        }
+        final text = element.value;
+        final bits = StringBuffer();
+        for (var i = 0; i < text.length; i++) {
+          final c = text[i];
+          if (_isWhiteSpace(c)) {
+            continue;
+          }
+          if (c != '0' && c != '1') {
+            throw _xmlError(element, path, 'binary digits expected');
+          }
+          bits.write(c);
+        }
+        final digits = bits.toString();
+        final bytes = Uint8List((digits.length + 7) >> 3);
+        for (var i = 0; i < digits.length; i++) {
+          if (digits[i] == '1') {
+            bytes[i >> 3] |= 0x80 >> (i % 8);
+          }
+        }
+        return BitString(bytes, bytes.length * 8 - digits.length);
+      case Asn1TypeKind.octetString:
+        final inside = element.hasElements ? _plainContained(position) : null;
+        // OCTET STRING (CONTAINING Type): the value in it, as an element.
+        return inside != null
+            ? _ofFound(element, inside, position, path, depth, true)
+            : _xmlHex(element, path);
+      case Asn1TypeKind.objectIdentifier || Asn1TypeKind.relativeOid || Asn1TypeKind.time:
+        return _xmlTextOf(element, path, 'text');
+      case Asn1TypeKind.characterString:
+        // Every character counts, white space included.
+        if (element.hasElements) {
+          throw _xmlError(element, path, 'text expected, found elements');
+        }
+        return element.value;
+      default:
+        // ANY, open types, types of modules not given: the BER encoding, as hexadecimal digits.
+        return _xmlHex(element, path);
+    }
+  }
+
+  Map<String, Object?> _fields(_XmlElement element, Asn1Type t, String path, int depth) {
+    final fields = <String, Object?>{};
+    _reading.add(_BuildFrame(t, fields));
+    final fromTable = <(Asn1Component, _XmlElement)>[];
+    for (final child in element.elements) {
+      final name = child.name;
+      final component = t.components.find((c) => _xmlNameOfNamed(c.name, c.type) == name);
+      if (component == null) {
+        // A component of a later version of an extensible type: nothing to read it with.
+        if (t.isExtensible) {
+          continue;
+        }
+        throw _xmlError(child, path, '<${_unquoted(name)}> is not a component of $t');
+      }
+      if (fields.containsKey(component.name) || fromTable.any((f) => f.$1 == component)) {
+        throw _xmlError(child, path, '<$name> is repeated');
+      }
+      if (_tableOfComponent(component.type).open != null) {
+        // Its type is said by another component: read after the others.
+        fromTable.add((component, child));
+        continue;
+      }
+      fields[component.name] = read(child, component.type, '$path.$name', depth + 1);
+    }
+    for (final (component, child) in fromTable) {
+      final (:open, :shape) = _tableOfComponent(component.type);
+      final found = _typeFromTable(open!, (reference) => _identifyIn(_reading, reference)).type;
+      final childPath = '$path.${component.name}';
+      if (shape == _TableShape.items && found != null) {
+        final elementType = component.type.resolve()!.elementType!;
+        final items = <Object?>[];
+        for (final item in child.elements) {
+          items.add(
+              _ofFound(item, found, elementType, '$childPath[${items.length}]', depth + 2, false));
+        }
+        fields[component.name] = items;
+      } else {
+        fields[component.name] = _ofFound(child, shape == _TableShape.items ? null : found,
+            component.type, childPath, depth + 1, shape == _TableShape.contents);
+      }
+    }
+    _reading.removeLast();
+    return fields;
+  }
+
+  /// A value whose type was found: the element inside, read with that type. Without a type, or
+  /// with digits in place of an element, the hexadecimal digits of an encoding, as the position
+  /// says.
+  Object? _ofFound(_XmlElement element, Asn1Type? found, Asn1Type position, String path, int depth,
+      bool contents) {
+    final inner = found != null && element.hasElements ? _onlyChild(element, path) : null;
+    if (found == null || inner == null) {
+      return found != null && contents
+          ? _xmlHex(element, path)
+          : read(element, position, path, depth);
+    }
+    final node = _nodeFromText(found, read(inner, found, path, depth + 1), path, 'XML');
+    return contents ? tree.encode([node], EncodingRules.der) : node;
+  }
+
+  /// A value that is its own element: an item of a SEQUENCE OF BOOLEAN, ENUMERATED, NULL or
+  /// CHOICE, and the alternative of a CHOICE.
+  Object? _item(_XmlElement element, Asn1Type itemType, String path, int depth) {
+    final t = itemType.resolve();
+    final name = element.name;
+    switch (t?.kind) {
+      case Asn1TypeKind.boolean:
+        if (name == 'true') {
+          return true;
+        }
+        if (name == 'false') {
+          return false;
+        }
+        throw _xmlError(element, path, '<true/> or <false/> expected');
+      case Asn1TypeKind.enumerated:
+        return name;
+      case Asn1TypeKind.asn1Null:
+        if (name != 'NULL') {
+          throw _xmlError(element, path, '<NULL/> expected');
+        }
+        return null;
+      case Asn1TypeKind.choice:
+        final alternative = t!.components.find((c) => _xmlNameOfNamed(c.name, c.type) == name);
+        if (alternative == null) {
+          throw _xmlError(element, path, '<${_unquoted(name)}> is not an alternative of $t');
+        }
+        return Asn1Choice(alternative.name,
+            read(element, alternative.type, '$path.${alternative.name}', depth + 1));
+      default:
+        return read(element, itemType, path, depth);
+    }
+  }
+}
+
+// ---------------------------------------------------------------
+// What Asn1Schema offers.
+// ---------------------------------------------------------------
+
+String _toXml(Asn1Element element, bool indented) =>
+    _writeXmlElement(_xmlNameOf(element.type), element, indented, 0);
+
+Asn1Element _fromXml(Asn1Schema schema, String xml, Object type, DecodeOptions options) {
+  final resolved = _typeOf(schema, type);
+  final root = _parseXml(xml);
+  final name = _xmlNameOf(resolved);
+  if (root.name != name) {
+    throw _xmlError(root, name, 'element <$name> expected, found <${_unquoted(root.name)}>');
+  }
+  final value = _XmlToValues().read(root, resolved, name, 1);
+  return _elementFromText(schema, resolved, value, options, 'XML');
+}

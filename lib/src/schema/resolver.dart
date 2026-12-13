@@ -132,7 +132,8 @@ final class Asn1Schema {
   /// [DecodeOptions.checkConstraints] checks when decoding).
   ///
   /// Throws [ArgumentError] when the value doesn't fit the type, or a constraint doesn't allow
-  /// it.
+  /// it, and [Asn1ParseException] when bytes given for an ANY or an open type are not an
+  /// encoding.
   Uint8List encode(
     Object type,
     Object? value, {
@@ -147,6 +148,51 @@ final class Asn1Schema {
   /// give [encode] a map mixing decoded elements and new values.
   Uint8List encodeElement(Asn1Element element, {EncodingRules rules = EncodingRules.der}) =>
       _encodeValue(this, element.type, element, rules, false);
+
+  /// Writes a value of the given type as JSON, by the JSON Encoding Rules (X.697): [type] and
+  /// [value] are those of [encode]. With [indented] the text is on several lines.
+  ///
+  /// Throws [ArgumentError] when the value doesn't fit the type.
+  String toJson(Object type, Object? value, {bool indented = false}) =>
+      _toJson(_elementOf(this, type, value), indented);
+
+  /// Writes a decoded element as JSON (X.697). With [indented] the text is on several lines.
+  ///
+  /// Throws [Asn1ParseException] when the contents of a value are not valid and were not checked
+  /// when it was decoded: a REAL that is not a number.
+  String elementToJson(Asn1Element element, {bool indented = false}) => _toJson(element, indented);
+
+  /// Reads the JSON of a value of the given type (X.697). The element is the one [decode] gives
+  /// for the DER encoding of the value; [DecodeOptions.checkConstraints] checks the constraints
+  /// of the schema, the other options have no meaning here.
+  ///
+  /// Throws [Asn1ParseException] when the text is not JSON, or not a value of the type.
+  Asn1Element fromJson(String json, Object type, {DecodeOptions options = DecodeOptions.none}) =>
+      _fromJson(this, json, type, options);
+
+  /// Writes a value of the given type as XML, by the basic XML Encoding Rules (X.693): [type]
+  /// and [value] are those of [encode]. With [indented] the text is on several lines.
+  ///
+  /// Throws [ArgumentError] when the value doesn't fit the type, or holds a character that XML
+  /// can't have.
+  String toXml(Object type, Object? value, {bool indented = false}) =>
+      _toXml(_elementOf(this, type, value), indented);
+
+  /// Writes a decoded element as XML (X.693). With [indented] the text is on several lines.
+  ///
+  /// Throws [ArgumentError] when a string holds a character that XML can't have, and
+  /// [Asn1ParseException] when the contents of a value are not valid and were not checked when
+  /// it was decoded.
+  String elementToXml(Asn1Element element, {bool indented = false}) => _toXml(element, indented);
+
+  /// Reads the XML of a value of the given type (X.693). The element is the one [decode] gives
+  /// for the DER encoding of the value; [DecodeOptions.checkConstraints] checks the constraints
+  /// of the schema, the other options have no meaning here. A DTD is refused, and no entities
+  /// are read but the five of XML: the text is not trusted.
+  ///
+  /// Throws [Asn1ParseException] when the text is not XML, or not a value of the type.
+  Asn1Element fromXml(String xml, Object type, {DecodeOptions options = DecodeOptions.none}) =>
+      _fromXml(this, xml, type, options);
 
   /// Builds the node of a value of the given type (see [encode]), to be encoded later or nested.
   Node toNode(Object type, Object? value) => _buildNode(this, type, value);

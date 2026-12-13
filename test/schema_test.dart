@@ -313,7 +313,7 @@ void main() {
     expect(() => demo.encode('Algo', {'algorithm': '1.2.3', 'parameters': bytes('02 01 07 05 00')}),
         throwsArgument);
     expect(() => demo.encode('Algo', {'algorithm': '1.2.3', 'parameters': bytes('02 05 07')}),
-        throwsArgument);
+        throwsParse);
   });
 
   test('open types are encoded and decoded with the type the object set gives', () {

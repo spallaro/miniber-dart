@@ -262,6 +262,35 @@ Asn1Type? _plainContained(Asn1Type position) {
       : contained;
 }
 
+/// How a component holds the values whose type an object set gives.
+enum _TableShape {
+  /// The component is the open type.
+  value,
+
+  /// An OCTET STRING, with the value encoded in it.
+  contents,
+
+  /// A SEQUENCE OF or SET OF the open type.
+  items,
+}
+
+/// The open type that says, with another component, the type of the values of a component; null
+/// if the component is not one of these.
+({Asn1Type? open, _TableShape shape}) _tableOfComponent(Asn1Type type) {
+  final definition = type.resolve();
+  switch (definition?.kind) {
+    case Asn1TypeKind.octetString:
+      return (open: _tableOf(_containedOf(type)), shape: _TableShape.contents);
+    case Asn1TypeKind.sequenceOf || Asn1TypeKind.setOf:
+      return (open: _tableOf(definition!.elementType), shape: _TableShape.items);
+    default:
+      return (
+        open: definition?.kind == Asn1TypeKind.openType ? _tableOf(type) : null,
+        shape: _TableShape.value
+      );
+  }
+}
+
 // ---------------------------------------------------------------
 // Shared helpers.
 // ---------------------------------------------------------------

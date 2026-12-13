@@ -52,7 +52,7 @@ final RegExp _digits = RegExp(r'^[0-9]+$');
 
 Uint8List _oidContents(String value, bool relative) {
   final typeName = relative ? 'RELATIVE-OID' : 'OBJECT IDENTIFIER';
-  ArgumentError invalid() => ArgumentError.value(value, 'value', 'Invalid $typeName.');
+  ArgumentError invalid() => ArgumentError('Invalid $typeName "$value".');
   final arcs = <BigInt>[];
   for (final part in value.split('.')) {
     if (!_digits.hasMatch(part) || (part.length > 1 && part[0] == '0')) {

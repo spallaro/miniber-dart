@@ -11,8 +11,8 @@ encodings and the same errors.
 Pure Dart, no dependencies: it runs wherever Dart does, Flutter and the web included. Dart 3.5
 or later.
 
-**In development.** The nodes and the ASN.1 modules are here. Not here yet: JSON and XML,
-generated code.
+**In development.** The nodes, the ASN.1 modules, JSON and XML are here. Not here yet: generated
+code.
 
 ## A quick look
 
@@ -176,6 +176,46 @@ identifying component (`definedValue`), and so are the contents of
 
 `schema.modules`, `getType`, `getValue`, `getClass`, `getObject` and `getObjectSet` give what the
 modules define; `schema.diagnostics` what was skipped as not supported.
+
+## JSON and XML
+
+With a schema, a value is written as JSON by the JSON Encoding Rules (X.697) and as XML by the
+basic XML Encoding Rules (X.693), and read back from them.
+
+```dart
+import 'package:miniber/miniber.dart';
+
+void main() {
+  final schema = Asn1Schema.parse([
+    """
+    Shop DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+      Item ::= SEQUENCE { code PrintableString, quantity INTEGER, gift BOOLEAN DEFAULT FALSE }
+    END
+    """
+  ]);
+
+  print(schema.toJson('Item', {'code': 'A-1', 'quantity': 2}));
+  // {"code":"A-1","quantity":2}
+  print(schema.toXml('Item', {'code': 'A-1', 'quantity': 2}));
+  // <Item><code>A-1</code><quantity>2</quantity></Item>
+
+  final item = schema.fromJson('{"code":"B-7","quantity":1,"gift":true}', 'Item');
+  print(item.field('gift')!.boolean); // true
+  print(schema.encodeElement(item).length); // 13
+  print(schema.elementToXml(item, indented: true));
+}
+```
+
+`toJson` and `toXml` take a type and a value, as `encode` does; `elementToJson` and
+`elementToXml` take a decoded element. With `indented: true` the text is on several lines.
+`fromJson` and `fromXml` give the element `decode` gives for the DER encoding of the value, so
+what is read is encoded with `encodeElement`; with `DecodeOptions.checkConstraints` the
+constraints of the schema are checked. A text that is not valid, or not a value of the type, is
+an `Asn1ParseException`.
+
+The texts are not trusted: the readers are the library's own, numbers have any size, nesting is
+limited to 64 levels, and XML is read without DTD and without entities other than the five of
+XML.
 
 ## Tests
 

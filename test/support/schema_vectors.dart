@@ -19,8 +19,7 @@ abstract interface class VectorSources {
   Uint8List data(String name);
 }
 
-/// The lines the library gives for the cases, beside the ones expected of them. JSON and XML are
-/// not part of this: their cases, and the lines about them, are left out of both.
+/// The lines the library gives for the cases, beside the ones expected of them.
 ({List<String> expected, List<String> actual, int cases}) runSchemaVectors(
     List<String> lines, VectorSources sources) {
   final expected = <String>[];
@@ -75,13 +74,16 @@ abstract interface class VectorSources {
               for (final p in parts.skip(4))
                 if (p.isNotEmpty) int.parse(p, radix: 16)
             ]);
-      _decodeCase(schema, _options(parts[2]), parts[3], data, actual);
-      // What follows "json:" is about JSON and XML.
-      final rest = body();
-      final text = rest.indexWhere((l) => l.startsWith('json: '));
-      expected.addAll(text < 0 ? rest : rest.sublist(0, text));
+      _decodeCase(schema, _options(parts[2]), parts[3], data, parts[1] != 'file', actual);
+      expected.addAll(body());
     } else if (line.startsWith('> json ') || line.startsWith('> xml ')) {
-      body();
+      cases++;
+      expected.add(line);
+      actual.add(line);
+      final parts = line.split(' ');
+      final text = parts.length > 4 ? parts.skip(4).join(' ') : '';
+      _textCase(schema, parts[1] == 'json', _options(parts[2]), parts[3], text, actual);
+      expected.addAll(body());
     }
   }
   return (expected: expected, actual: actual, cases: cases);
@@ -106,7 +108,7 @@ Asn1Schema? _schemaCase(List<String> Function() texts, List<String> output) {
 }
 
 void _decodeCase(Asn1Schema? schema, DecodeOptions options, String typeName, Uint8List data,
-    List<String> output) {
+    bool indented, List<String> output) {
   if (schema == null) {
     output.add('error: no schema');
     return;
@@ -122,11 +124,78 @@ void _decodeCase(Asn1Schema? schema, DecodeOptions options, String typeName, Uin
     return;
   }
   _written(schema, element, output);
+  _textForms(schema, element, indented, output);
+}
+
+// JSON or XML read as a value of a type: the value, and its encodings. In an "xml" case, "\n"
+// stands for a line break.
+void _textCase(Asn1Schema? schema, bool json, DecodeOptions options, String typeName, String text,
+    List<String> output) {
+  if (schema == null) {
+    output.add('error: no schema');
+    return;
+  }
+  final Asn1Element element;
+  try {
+    element = json
+        ? schema.fromJson(text, typeName, options: options)
+        : schema.fromXml(text.replaceAll(r'\n', '\n'), typeName, options: options);
+  } on Asn1ParseException catch (ex) {
+    output.add('error: ${_textError(ex.message)}');
+    return;
+  } on ArgumentError {
+    output.add('error: no such type');
+    return;
+  }
+  _written(schema, element, output);
+  _textForms(schema, element, false, output);
+}
+
+// Messages that are not the same in the libraries: those of the XML reader (in .NET, the one of
+// the framework) and those about a value that can't be encoded, which name types of .NET.
+String _textError(String message) {
+  for (final prefix in ['Invalid XML: ', 'Invalid JSON value: ', 'Invalid XML value: ']) {
+    if (message.startsWith(prefix)) {
+      return prefix.substring(0, prefix.length - 2);
+    }
+  }
+  return message;
+}
+
+// The value as JSON and as XML, and what comes of reading each again.
+void _textForms(Asn1Schema schema, Asn1Element element, bool indented, List<String> output) {
+  for (final json in [true, false]) {
+    final name = json ? 'json' : 'xml';
+    final String text;
+    try {
+      text = json ? schema.elementToJson(element) : schema.elementToXml(element);
+      output.addAll('$name: $text'.split('\n')); // a string can hold line breaks
+      if (indented) {
+        final lines = json
+            ? schema.elementToJson(element, indented: true)
+            : schema.elementToXml(element, indented: true);
+        for (final line in lines.split('\n')) {
+          output.add('  $line');
+        }
+      }
+    } on ArgumentError {
+      output.add('$name: error');
+      continue;
+    }
+    try {
+      final back = json ? schema.fromJson(text, element.type) : schema.fromXml(text, element.type);
+      output.add('$name.der: ${_hex(schema.encodeElement(back))}');
+    } on Asn1ParseException catch (ex) {
+      output.add('$name.der: error: ${_textError(ex.message)}');
+    } on ArgumentError {
+      output.add('$name.der: error');
+    }
+  }
 }
 
 // The value in ASN.1 notation, what the notation doesn't show, and the encodings.
 void _written(Asn1Schema schema, Asn1Element element, List<String> output) {
-  for (final line in element.toString().split('\n')) {
+  for (final line in element.toString().replaceAll('\r\n', '\n').split('\n')) {
     output.add('  $line');
   }
   _details(element, element.name, 0, output);
