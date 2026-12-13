@@ -1,0 +1,2195 @@
+// © 2026 Sebastiano Pallaro
+// Released under the terms of MIT license.
+// Please see LICENSE for more details.
+
+part of '../schema.dart';
+
+/// The classes every module has without defining or importing them (X.681 annex A and B).
+const _builtinClasses = '''
+    ASN1 DEFINITIONS ::= BEGIN
+        TYPE-IDENTIFIER ::= CLASS { &id OBJECT IDENTIFIER UNIQUE, &Type }
+            WITH SYNTAX { &Type IDENTIFIED BY &id }
+        ABSTRACT-SYNTAX ::= CLASS {
+            &id OBJECT IDENTIFIER UNIQUE,
+            &Type,
+            &property BIT STRING { handles-invalid-encodings(0) } DEFAULT {}
+        } WITH SYNTAX { &Type IDENTIFIED BY &id [HAS PROPERTY &property] }
+    END''';
+
+bool _isBuiltinClass(String name) {
+  return name == 'TYPE-IDENTIFIER' || name == 'ABSTRACT-SYNTAX';
+}
+
+/// An optional sign and digits alone, as a number; null for anything else.
+BigInt? _parseSignedInteger(String text) {
+  final digits = text.startsWith('-') || text.startsWith('+') ? text.substring(1) : text;
+  if (digits.isEmpty) return null;
+  if (!_onlyDigits(digits)) return null;
+  return text.startsWith('-') ? -BigInt.parse(digits) : BigInt.parse(digits);
+}
+
+/// A set of ASN.1 modules, parsed from text, with references resolved across them.
+///
+/// Supported: the X.680 type notation (SEQUENCE, SET, CHOICE, OF, OPTIONAL, DEFAULT, extensions,
+/// COMPONENTS OF, tags with EXPLICIT/IMPLICIT/AUTOMATIC TAGS), the 1988 ANY DEFINED BY, value
+/// assignments (OBJECT IDENTIFIER and INTEGER values are resolved), IMPORTS between the given
+/// modules, information object classes, objects and object sets (X.681), parameterized types
+/// (X.683). MACROs are not supported: they are reported in [diagnostics], and types depending on
+/// them become [Asn1TypeKind.openType]. Imports from modules that are not given are reported in
+/// [diagnostics] too, and their references have a null target.
+final class Asn1Schema {
+  Asn1Schema._(this.modules, this.diagnostics)
+      : _builtin = _Parser.parse(_builtinClasses, <Asn1Diagnostic>[])[0];
+
+  /// Parses ASN.1 modules. Each text can hold one or more modules; modules can import from each
+  /// other. Throws [Asn1SchemaException] for a syntax error, an unknown reference, an invalid
+  /// value.
+  factory Asn1Schema.parse(Iterable<String> texts) {
+    final diagnostics = <Asn1Diagnostic>[];
+    final modules = <Asn1Module>[];
+    for (final text in texts) {
+      modules.addAll(_Parser.parse(text, diagnostics));
+    }
+    final names = <String>{};
+    for (final module in modules) {
+      if (!names.add(module.name)) {
+        // The first name given twice, at its second module.
+        final first = modules.firstWhere((m) => modules.where((o) => o.name == m.name).length > 1);
+        final second = modules.where((m) => m.name == first.name).elementAt(1);
+        throw Asn1SchemaException(
+            'Module ${second.name} is given twice.', second.name, second.line, second.column);
+      }
+    }
+    final schema = Asn1Schema._(modules, diagnostics);
+    try {
+      _Resolver(schema).run();
+    } on _UnsupportedAssignment catch (ex) {
+      // Inside a parameterized type, read when it is used: there is no assignment to skip.
+      throw Asn1SchemaException(
+          ex.message.replaceFirst(': skipped.', ' here.'), ex.moduleName, ex.line, ex.column);
+    }
+    return schema;
+  }
+
+  /// The modules, in the order given.
+  final List<Asn1Module> modules;
+
+  /// Warnings: unsupported constructs, imports from modules that were not given.
+  final List<Asn1Diagnostic> diagnostics;
+
+  // Not one of modules: it holds the built-in classes alone.
+  final Asn1Module _builtin;
+
+  /// The module with the given name, or null.
+  Asn1Module? getModule(String name) => modules.find((m) => m.name == name);
+
+  /// Decodes BER/DER/CER data as a value of the given type.
+  ///
+  /// [data] holds exactly one value. [type] is an [Asn1Type], or the name of one: "Type" or
+  /// "Module.Type". With [DecodeOptions.requireDer] or [DecodeOptions.requireCer], the rules that
+  /// need the schema are checked too: contents of implicitly tagged values, DEFAULT values not
+  /// encoded, SET in tag order and SET OF in encoding order. [DecodeOptions.checkConstraints]
+  /// checks the constraints of the schema. [definedBy] gives the types for ANY DEFINED BY: the
+  /// key is the value of the identifying component (dotted OBJECT IDENTIFIER, or INTEGER); see
+  /// [Asn1Element.definedValue].
+  ///
+  /// Throws [Asn1ParseException] when the data is not a valid value of the type.
+  Asn1Element decode(
+    Uint8List data,
+    Object type, {
+    DecodeOptions options = DecodeOptions.none,
+    int maxDepth = defaultMaxDepth,
+    int maxNodes = noNodeLimit,
+    Map<String, Asn1Type>? definedBy,
+  }) =>
+      _decodeData(this, data, type, options, maxDepth, maxNodes, definedBy);
+
+  /// Decodes an already decoded node as a value of the given type: e.g. the contents of an OCTET
+  /// STRING, decoded apart. The rules on identifier and length octets were, or were not, checked
+  /// when the node was decoded.
+  ///
+  /// Throws [Asn1ParseException] when the node is not a valid value of the type.
+  Asn1Element decodeNode(
+    Node node,
+    Object type, {
+    DecodeOptions options = DecodeOptions.none,
+    Map<String, Asn1Type>? definedBy,
+  }) =>
+      _decodeNode(this, node, type, options, definedBy);
+
+  /// Encodes a value of the given type.
+  ///
+  /// [type] is an [Asn1Type], or the name of one: "Type" or "Module.Type". [value] is: a [bool];
+  /// a [BigInt], an [int] or a named number as a [String] (INTEGER, ENUMERATED); a [String]
+  /// (character strings, OBJECT IDENTIFIER); a [Uint8List] (OCTET STRING); a [BitString], a
+  /// [Uint8List] or a list with the names of the bits set (BIT STRING); an [Asn1Time] or a
+  /// [DateTime] (times); a `Map<String, Object?>` of field names, or an [Asn1Fields] (SEQUENCE,
+  /// SET); a [List] or another [Iterable] (SEQUENCE OF, SET OF); an [Asn1Choice] or a map with
+  /// one entry (CHOICE); a [double] (REAL); a [Node] or an encoded [Uint8List] (ANY, open types);
+  /// or an [Asn1Element] (at any level). null is NULL, and an OPTIONAL component left out.
+  ///
+  /// [checkConstraints] checks the value against the constraints of the schema first (the ones
+  /// [DecodeOptions.checkConstraints] checks when decoding).
+  ///
+  /// Throws [ArgumentError] when the value doesn't fit the type, or a constraint doesn't allow
+  /// it.
+  Uint8List encode(
+    Object type,
+    Object? value, {
+    EncodingRules rules = EncodingRules.der,
+    bool checkConstraints = false,
+  }) =>
+      _encodeValue(this, type, value, rules, checkConstraints);
+
+  /// Encodes a decoded element again, from its values: the result is canonical for the rules
+  /// (e.g. a DEFAULT value written in BER is left out). For a byte-for-byte copy of BER data
+  /// encode `element.node` with [EncodingRules.ber]. Elements are read-only: to change a value,
+  /// give [encode] a map mixing decoded elements and new values.
+  Uint8List encodeElement(Asn1Element element, {EncodingRules rules = EncodingRules.der}) =>
+      _encodeValue(this, element.type, element, rules, false);
+
+  /// Builds the node of a value of the given type (see [encode]), to be encoded later or nested.
+  Node toNode(Object type, Object? value) => _buildNode(this, type, value);
+
+  /// A type by name: "Type" (it must be defined in a single module) or "Module.Type". Throws
+  /// [ArgumentError] if there is none.
+  Asn1Type getType(String name) => _get(name, (m) => m.types);
+
+  /// A type by name: "Type" (it must be defined in a single module) or "Module.Type"; null if
+  /// there is none.
+  Asn1Type? tryGetType(String name) => _find(name, (m) => m.types).found;
+
+  /// A value assignment by name: "value" (defined in a single module) or "Module.value". Throws
+  /// [ArgumentError] if there is none.
+  Asn1ValueAssignment getValue(String name) => _get(name, (m) => m.values);
+
+  /// A value assignment by name: "value" (defined in a single module) or "Module.value"; null
+  /// if there is none.
+  Asn1ValueAssignment? tryGetValue(String name) => _find(name, (m) => m.values).found;
+
+  /// An information object class by name: "CLASS" (defined in a single module) or
+  /// "Module.CLASS". Throws [ArgumentError] if there is none.
+  Asn1Class getClass(String name) {
+    final found = tryGetClass(name);
+    if (found == null) {
+      final direct = _find(name, (m) => m.classes);
+      throw ArgumentError(direct.found != null ? '$name not found.' : direct.error);
+    }
+    return found;
+  }
+
+  /// An information object class by name: "CLASS" (defined in a single module) or
+  /// "Module.CLASS"; null if there is none.
+  Asn1Class? tryGetClass(String name) {
+    final found = _find(name, (m) => m.classes).found;
+    if (found != null) {
+      return found;
+    }
+    // TYPE-IDENTIFIER and ABSTRACT-SYNTAX, unless a module defines its own.
+    return _isBuiltinClass(name) && !modules.any((m) => m.classes.containsKey(name))
+        ? _builtin.classes[name]
+        : null;
+  }
+
+  /// An information object by name: "name" (defined in a single module) or "Module.name".
+  /// Throws [ArgumentError] if there is none.
+  Asn1Object getObject(String name) => _get(name, (m) => m.objects);
+
+  /// An information object by name: "name" (defined in a single module) or "Module.name"; null
+  /// if there is none.
+  Asn1Object? tryGetObject(String name) => _find(name, (m) => m.objects).found;
+
+  /// An information object set by name: "Name" (defined in a single module) or "Module.Name".
+  /// Throws [ArgumentError] if there is none.
+  Asn1ObjectSet getObjectSet(String name) => _get(name, (m) => m.objectSets);
+
+  /// An information object set by name: "Name" (defined in a single module) or "Module.Name";
+  /// null if there is none.
+  Asn1ObjectSet? tryGetObjectSet(String name) => _find(name, (m) => m.objectSets).found;
+
+  T _get<T extends Object>(String name, Map<String, T> Function(Asn1Module module) table) {
+    final result = _find(name, table);
+    final found = result.found;
+    if (found == null) {
+      throw ArgumentError(result.error);
+    }
+    return found;
+  }
+
+  ({T? found, String error}) _find<T extends Object>(
+      String name, Map<String, T> Function(Asn1Module module) table) {
+    final dot = name.indexOf('.');
+    if (dot > 0) {
+      final module = getModule(name.substring(0, dot));
+      final found = module != null ? table(module)[name.substring(dot + 1)] : null;
+      return found != null ? (found: found, error: '') : (found: null, error: '$name not found.');
+    }
+    final matches = modules.where((m) => table(m).containsKey(name)).toList();
+    if (matches.length == 1) {
+      return (found: table(matches[0])[name], error: '');
+    }
+    return (
+      found: null,
+      error: matches.isEmpty
+          ? '$name not found.'
+          : '$name is defined in more modules (${matches.map((m) => m.name).join(', ')}): '
+              'use Module.$name.',
+    );
+  }
+}
+
+// ---------------------------------------------------------------
+// Resolution.
+// ---------------------------------------------------------------
+
+class _Resolver {
+  final Asn1Schema _schema;
+  final List<Asn1Module> _modules;
+  final List<Asn1Diagnostic> _diagnostics;
+  final _reportedMissingModules = Set<String>();
+  final _expanded = Set<Asn1Type>();
+  final _expanding = Set<Asn1Type>();
+
+  _Resolver(this._schema)
+      : _modules = _schema.modules,
+        _diagnostics = _schema.diagnostics;
+
+  void run() {
+    final schema = _schema;
+    final linkReference = (Asn1Type t) => _linkReference(t);
+    final expand = (Asn1Type t) => _expand(t);
+    final finish = (Asn1Type t) => _finish(t);
+    final checkChoiceNesting = (Asn1Type t) => _checkChoiceNesting(t);
+    final resolveDefaults = (Asn1Type t) => _resolveDefaults(t);
+    final resolveValueRange = (Asn1Type t) => _resolveValueRange(t);
+    // A module is known by its name and by its identifier: an import that names a module no one
+    // has, with the identifier of one that is there, is from that one. (RFC 5911 imports from
+    // "PKIX-CommonTypes" with the identifier of PKIX-CommonTypes-2009.)
+    for (final module in _modules) {
+      if (module._headerOid != null) {
+        module.objectIdentifier = _tryOid(module._headerOid!, module, false);
+      }
+    }
+    for (final module in _modules) {
+      for (final imported in module._importedModules) {
+        if (imported.identifier == null || schema.getModule(imported.module) != null) {
+          continue;
+        }
+        final identifier = _tryOid(imported.identifier!, module, false);
+        if (identifier == null) {
+          continue;
+        }
+        final same = _modules.where((m) => m.objectIdentifier == identifier).toList();
+        if (same.length != 1) {
+          continue;
+        }
+        for (final MapEntry(key: symbol, value: from) in module.imports.entries.toList()) {
+          if (from == imported.module) {
+            module.imports[symbol] = same[0].name;
+          }
+        }
+        imported.module = same[0].name;
+      }
+    }
+    for (final module in _modules) {
+      for (final imported in module._importedModules) {
+        final key = '${module.name}>${imported.module}';
+        if (schema.getModule(imported.module) == null && !_reportedMissingModules.contains(key)) {
+          _reportedMissingModules.add(key);
+          _diagnostics.add(Asn1Diagnostic._(
+              'Module ${imported.module} is not given: types imported from it can\'t be resolved.',
+              module.name,
+              imported.line,
+              imported.column));
+        }
+      }
+    }
+    // A name imported from a module that imports it in turn (X.680 13.13: a module exports what
+    // it imports too): the import is taken from the module that defines the name.
+    for (final module in _modules) {
+      for (final name in [...module.imports.keys]) {
+        var source = schema.getModule(module.imports[name]!);
+        for (var guard = 0; source != null && guard < 100 && !_defines(source, name); guard++) {
+          final next = source.imports[name];
+          final further = next != null ? schema.getModule(next) : null;
+          if (further == null) break;
+          source = further;
+        }
+        if (source != null && _defines(source, name)) {
+          module.imports[name] = source.name;
+        }
+      }
+    }
+    // The classes every module has: their fields have types of their own.
+    for (final type in _classTypes(schema._builtin)) {
+      _walk(type, linkReference);
+      _walk(type, expand);
+      _walk(type, finish);
+    }
+    schema._builtin._tokens = null;
+    // OTHER-NAME ::= TYPE-IDENTIFIER: another name for a class, read as a type that is a
+    // reference. Known only now that every module is there.
+    for (var round = 0, renamed = 1; renamed > 0 && round < 100; round++) {
+      renamed = 0;
+      for (final module in _modules) {
+        for (final type in [...module.types.values]) {
+          if (type.kind != Asn1TypeKind.reference ||
+              type.tag != null ||
+              type.constraint != null ||
+              type.target != null ||
+              type._argumentsStart >= 0) {
+            continue;
+          }
+          final _same = _findClass(type.referenceName!, type.referenceModule, module);
+          if (_same != null) {
+            module.types.remove(type.name!);
+            module.classes[type.name!] = _same;
+            module._unsupportedNames.add(type.name!);
+            renamed++;
+          }
+        }
+      }
+    }
+    // The fields of the classes: a field written with the name of a class holds objects, not
+    // values. Known only now that every module is there.
+    for (final module in _modules) {
+      for (final objectClass in module.classes.values) {
+        for (final field in objectClass.fields) {
+          _classifyField(field, module);
+        }
+      }
+    }
+    // Objects and object sets: read now that the classes, which say how they are written, are known.
+    _readObjects();
+    // Parameterized objects and object sets, parameterized types (read once for each way they
+    // are used), CLASS.&field as a type and the object sets of the table constraints. What one
+    // of these reads can use the others: again, until nothing new comes out.
+    final count = () => _allSets.length + _allObjects.length + _instances.length;
+    for (var round = 0, before = -1; round < 20 && before != count(); round++) {
+      before = count();
+      _expandParameterizedObjects();
+      _expandParameterized();
+      _resolveClassFields();
+    }
+    void everywhere(void Function(Asn1Type t) action, bool classes, bool values) {
+      for (final module in _modules) {
+        if (classes) {
+          for (final type in _classTypes(module)) {
+            _walk(type, action);
+          }
+        }
+        for (final type in module.types.values) {
+          _walk(type, action);
+        }
+        if (values) {
+          for (final value in module.values.values) {
+            _walk(value.type, action);
+          }
+        }
+      }
+    }
+
+    // 1. References.
+    for (final type in _instanceTypes()) {
+      _walk(type, linkReference);
+    }
+    for (final type in _objectTypes()) {
+      _walk(type, linkReference);
+    }
+    everywhere(linkReference, true, true);
+    // Information objects of a class that is not there (skipped, or one of the classes every
+    // module has) can't be described: dropped.
+    for (final module in _modules) {
+      for (final value in [...module.values.values]) {
+        if (value.type.resolve()?.kind != Asn1TypeKind.openType) {
+          continue;
+        }
+        module.values.remove(value.name);
+        module._unsupportedNames.add(value.name);
+        _diagnostics.add(Asn1Diagnostic._(
+            'Information object ${value.name} is not supported: skipped.',
+            module.name,
+            value.value.line,
+            value.value.column));
+      }
+    }
+    // 2. COMPONENTS OF and automatic tagging (needs the referenced SEQUENCEs).
+    for (final type in _instanceTypes()) {
+      _walk(type, expand);
+    }
+    for (final type in _objectTypes()) {
+      _walk(type, expand);
+    }
+    everywhere(expand, true, true);
+    // 3. Tag modes, named numbers.
+    for (final type in _instanceTypes()) {
+      _walk(type, finish);
+    }
+    for (final type in _objectTypes()) {
+      _walk(type, finish);
+    }
+    everywhere(finish, true, true);
+    // A CHOICE can't be one of its own alternatives without a tag in between: no data could tell
+    // the levels apart, and decoding would never end.
+    everywhere(checkChoiceNesting, false, true);
+    for (final type in _instanceTypes()) {
+      _walk(type, checkChoiceNesting);
+    }
+    // 4. Values.
+    for (final module in _modules) {
+      if (module._headerOid != null) {
+        module.objectIdentifier = _tryOid(module._headerOid!, module, false);
+      }
+      for (final value in module.values.values) {
+        _resolveValueAssignment(value, Set());
+      }
+    }
+    everywhere(resolveDefaults, false, false);
+    for (final type in _instanceTypes()) {
+      _walk(type, resolveDefaults);
+    }
+    _linkObjects();
+    // 5. Value ranges of INTEGER types (needs the values).
+    everywhere(resolveValueRange, false, false);
+    for (final type in _instanceTypes()) {
+      _walk(type, resolveValueRange);
+    }
+    // The text of the modules is no longer needed.
+    for (final module in _modules) {
+      module._tokens = null;
+    }
+  }
+
+  /// The types that are in no module: parameterized types read for their uses, and the types in the
+  /// fields of parameterized classes read for theirs.
+  List<Asn1Type> _instanceTypes() {
+    final types = [..._instances.values];
+    for (final instance in [..._classInstances.values]) {
+      for (final field in instance.fields) {
+        if (field.type != null) types.add(field.type!);
+        if (field.defaultType != null) types.add(field.defaultType!);
+      }
+    }
+    return types;
+  }
+
+  /// "(lower..upper)" alone: other constraints (unions, extensible ranges, SIZE, FROM...) are left as text.
+  void _resolveValueRange(Asn1Type type) {
+    final text = type.constraint?.trim();
+    if (text == null || text.length < 2 || !text.startsWith('(') || !text.endsWith(')')) return;
+    final parts = text.substring(1, text.length - 1).split('..');
+    if (parts.length != 2) return;
+    final minimum = _tryBound(parts[0].trim(), 'MIN', type);
+    final maximum = _tryBound(parts[1].trim(), 'MAX', type);
+    if (!minimum.known || !maximum.known) {
+      return;
+    }
+    type._rangeMinimum = minimum.value;
+    type._rangeMaximum = maximum.value;
+    type._hasValueRange = true;
+  }
+
+  /// The bound, null for MIN or MAX; known says whether it was understood.
+  ({bool known, BigInt? value}) _tryBound(String text, String unbounded, Asn1Type type) {
+    if (text == unbounded) {
+      return (known: true, value: null);
+    }
+    // A named number of the type: INTEGER { low(0), high(9) } (low..high).
+    final named = type.resolve()?.namedNumbers.find((n) => n.name == text);
+    if (named != null) {
+      return (known: true, value: named.number);
+    }
+    final number = _parseSignedInteger(text);
+    if (number != null) {
+      return (known: true, value: number);
+    }
+    if (text.isNotEmpty && _isLower(text[0])) {
+      final value = _findValue(text, type.module)?.value.number;
+      if (value != null) {
+        return (known: true, value: value);
+      }
+    }
+    return (known: false, value: null);
+  }
+
+  // ---------------------------------------------------------------
+  // Information objects and object sets.
+  // ---------------------------------------------------------------
+
+  // Every object, those written in place inside sets and other objects included.
+  final List<Asn1Object> _allObjects = [];
+  final List<Asn1ObjectSet> _allSets = [];
+
+  /// A class with a definition among the given modules, by the name written in a module.
+  Asn1Class? _findClass(String name, String? qualifier, Asn1Module module) {
+    if (qualifier != null) {
+      return _schema.getModule(qualifier)?.classes[name];
+    }
+    final own = module.classes[name];
+    if (own != null) {
+      return own;
+    }
+    if (module.types.containsKey(name)) {
+      return null;
+    }
+    final from = module.imports[name];
+    final imported = from != null ? _schema.getModule(from)?.classes[name] : null;
+    if (imported != null) {
+      return imported;
+    }
+    // The classes every module has (X.681 annex A and B).
+    return _isBuiltinClass(name) ? _schema._builtin.classes[name] : null;
+  }
+
+  /// A class by the name written in a type that is part of a parameterized type: the class given
+  /// for a parameter, or a class of the modules.
+  Asn1Class? _classIn(
+      Map<String, _Argument>? environment, String name, String? qualifier, Asn1Module module) {
+    final given = qualifier == null && environment != null ? environment[name]?.objectClass : null;
+    return given ?? _findClass(name, qualifier, module);
+  }
+
+  void _readObjects() {
+    void notSupported(
+        String what, String name, Object ex, Asn1Module module, int line, int column) {
+      if (ex is! Asn1SchemaException) throw ex;
+      _diagnostics.add(Asn1Diagnostic._(
+          '$what $name is not supported (${_trimEnd(ex.message, '.')}): skipped.',
+          module.name,
+          line,
+          column));
+    }
+
+    ;
+    // name{parameters} GOVERNOR ::= { ... }: a parameterized object or object set if the governor
+    // is a class, or one of the parameters. A parameterized value otherwise.
+    for (final module in _modules) {
+      for (final definition in [...module._parameterizedObjects.values]) {
+        if (_findClass(definition.governor!, definition.governorModule, module) != null ||
+            definition.governorModule == null &&
+                definition.parameters.any((p) => p.name == definition.governor)) {
+          continue;
+        }
+        module._parameterizedObjects.remove(definition.name);
+        final typeStart = definition._bodyStart - (definition.governorModule != null ? 4 : 2);
+        if (!definition.isSet && !module._parameterizedValues.containsKey(definition.name)) {
+          // name{...} Type ::= { ... }: a parameterized value of a type, in braces.
+          final value =
+              _ParameterizedType(definition.name, module, definition.parameters, typeStart);
+          value.line = definition.line;
+          value.column = definition.column;
+          module._parameterizedValues[definition.name] = value;
+          continue;
+        }
+        if (definition.isSet &&
+            !module._parameterized.containsKey(definition.name) &&
+            !module.types.containsKey(definition.name)) {
+          // Name{...} Type ::= { ... }: a parameterized set of values of a type.
+          final valueSet =
+              _ParameterizedType(definition.name, module, definition.parameters, typeStart);
+          valueSet.isValueSet = true;
+          valueSet.line = definition.line;
+          valueSet.column = definition.column;
+          module._parameterized[definition.name] = valueSet;
+          continue;
+        }
+        _diagnostics.add(Asn1Diagnostic._(
+            'Parameterized assignment ${definition.name} is not supported: skipped.',
+            module.name,
+            definition.line,
+            definition.column));
+      }
+    }
+    for (final module in _modules) {
+      // name CLASS ::= { ... } was read as a value: an object, if CLASS is a class.
+      for (final value in [...module.values.values].where((v) => v._bodyStart >= 0)) {
+        var objectClass = _findClass(value.type.referenceName!, value.type.referenceModule, module);
+        if (objectClass == null && value.type._argumentsStart >= 0) {
+          // name CLASS{...} ::= { ... }: an object of a parameterized class.
+          try {
+            objectClass = _classInstance(value.type.referenceName!, value.type.referenceModule,
+                module, value.type._argumentsStart, value.type._environment);
+          } catch (ex) {
+            module.values.remove(value.name);
+            module._unsupportedNames.add(value.name);
+            notSupported(
+                'Information object', value.name, ex, module, value.value.line, value.value.column);
+            continue;
+          }
+        }
+        if (objectClass == null) {
+          continue;
+        }
+        module.values.remove(value.name);
+        try {
+          module.objects[value.name] = _Parser.parseObjectAt(
+              module, value._bodyStart, value.name, objectClass, _diagnostics);
+        } catch (ex) {
+          module._unsupportedNames.add(value.name);
+          notSupported(
+              'Information object', value.name, ex, module, value.value.line, value.value.column);
+        }
+      }
+      for (final pending in module._pendingSets) {
+        var objectClass = _findClass(pending.governor, pending.governorModule, module);
+        if (objectClass == null && pending.governorArguments >= 0) {
+          // Name CLASS{...} ::= { ... }: an object set of a parameterized class.
+          try {
+            objectClass =
+                _classInstance(pending.governor, null, module, pending.governorArguments, null);
+          } catch (ex) {
+            notSupported(
+                'Information object set', pending.name, ex, module, pending.line, pending.column);
+            continue;
+          }
+        }
+        if (objectClass == null) {
+          // A set of values of a type (X.680 16.6): the type with the set as a constraint.
+          final subtype = _valueSetType(module, pending);
+          if (subtype != null) {
+            subtype.name = pending.name;
+            module.types[pending.name] = subtype;
+            module._unsupportedNames.remove(pending.name);
+            continue;
+          }
+          // Or a set of objects of a class that is not there.
+          _diagnostics.add(Asn1Diagnostic._(
+              'Information object (set) ${pending.name} is not supported: skipped.',
+              module.name,
+              pending.line,
+              pending.column));
+          continue;
+        }
+        try {
+          module.objectSets[pending.name] = _Parser.parseObjectSetAt(
+              module, pending._bodyStart, pending.name, objectClass, _diagnostics);
+        } catch (ex) {
+          notSupported(
+              'Information object set', pending.name, ex, module, pending.line, pending.column);
+        }
+      }
+    }
+    for (final module in _modules) {
+      for (final item in module.objects.values) {
+        _collect(item);
+      }
+      for (final set in module.objectSets.values) {
+        _collectSet(set);
+      }
+      module._pendingSets.length = 0;
+    }
+  }
+
+  // ---------------------------------------------------------------
+  // Parameterized types (X.683).
+  // ---------------------------------------------------------------
+
+  // A parameterized type with what is given for its parameters: read once.
+  final _instances = Map<String, Asn1Type>();
+
+  void _expandParameterized() {
+    final List<Asn1Type> pending = [];
+    final find = (Asn1Type root) => _walk(root, (t) {
+          if (t._argumentsStart >= 0 && t.target == null && t.kind == Asn1TypeKind.reference) {
+            pending.add(t);
+          }
+        });
+    for (final module in _modules) {
+      for (final type in _classTypes(module)) {
+        find(type);
+      }
+      for (final type in module.types.values) {
+        find(type);
+      }
+      for (final value in module.values.values) {
+        find(value.type);
+      }
+    }
+    for (final type in _objectTypes()) {
+      find(type);
+    }
+    for (var next = 0; next < pending.length; next++) {
+      final use = pending[next];
+      if (use.target != null) {
+        continue;
+      }
+      final name = use.referenceModule != null
+          ? '${use.referenceModule}.${use.referenceName}'
+          : use.referenceName!;
+      final definition = _findNamed(name, use.module, (m) => m._parameterized);
+      var reason = '';
+      if (definition != null) {
+        if (_instances.length >= _maxExpansions) {
+          throw _error(
+              'Parameterized types expanded more than $_maxExpansions times: ${use.referenceName}{...} never ends.',
+              use);
+        }
+        try {
+          final before = _instances.length;
+          use.target = _instantiate(use, definition);
+          if (_instances.length > before) {
+            find(use.target!); // the parameterized types it uses in turn
+          }
+          continue;
+        } catch (ex) {
+          if (ex is! Asn1SchemaException) rethrow;
+          reason = ' (${_trimEnd(ex.message, '.')})';
+        }
+      }
+      _warn(
+          'Parameterized type ${use.referenceName}{...} is not supported$reason: its values are kept as plain nodes.',
+          use);
+      use.kind = Asn1TypeKind.openType;
+      use.referenceName = null;
+      use.referenceModule = null;
+    }
+  }
+
+  // ---------------------------------------------------------------
+  // Fields of classes as types, table constraints (X.681 14, X.682 10).
+  // ---------------------------------------------------------------
+
+  final _classFieldsDone = Set<Asn1Type>();
+
+  void _resolveClassFields() {
+    final found = Set<Asn1Type>();
+    final find = (Asn1Type root) => _walk(root, (t) {
+          if (t._classReference != null) found.add(t);
+        });
+    for (final module in _modules) {
+      for (final type in _classTypes(module)) {
+        find(type);
+      }
+      for (final type in module.types.values) {
+        find(type);
+      }
+      for (final value in module.values.values) {
+        find(value.type);
+      }
+    }
+    for (final type in _objectTypes()) {
+      find(type);
+    }
+    for (final type in _instanceTypes()) {
+      find(type);
+    }
+    for (final type in found) {
+      if (_classFieldsDone.contains(type)) {
+        continue;
+      }
+      _classFieldsDone.add(type);
+      Asn1Class? objectClass;
+      if (type._classArgumentsStart >= 0) {
+        // CLASS{...}.&field: the parameterized class, with what is given for its parameters.
+        try {
+          objectClass = _classInstance(type._classReference!, type._classModule, type.module,
+              type._classArgumentsStart, type._environment);
+        } catch (ex) {
+          if (ex is! Asn1SchemaException) rethrow;
+          objectClass = null;
+        }
+      } else {
+        objectClass =
+            _classIn(type._environment, type._classReference!, type._classModule, type.module);
+      }
+      if (objectClass != null && type._environment?.containsKey(type._classReference!) == true) {
+        type._classReference = objectClass.name; // a parameter: the class given for it
+      }
+      final written =
+          '${type._classReference}${type._classArgumentsStart >= 0 ? '{...}' : ''}.${type._classFieldPath}';
+      final field = objectClass?.getField(type._classFieldPath!);
+      if (field == null ||
+          field.kind != Asn1FieldKind.type &&
+              field.kind != Asn1FieldKind.fixedTypeValue &&
+              field.kind != Asn1FieldKind.variableTypeValue) {
+        // A class that is not there, a field of a field, a set: an open type, as before.
+        if (type._instanceOf == null) {
+          _warn(
+              'Information object class field $written is not supported: its values are kept as plain nodes.',
+              type);
+        } else if (objectClass == null &&
+            type._classArgumentsStart < 0 &&
+            (_findNamed(
+                        type._classModule != null
+                            ? '${type._classModule}.${type._classReference}'
+                            : type._classReference!,
+                        type.module,
+                        (m) => m.types) !=
+                    null ||
+                type._classModule == null && _builtin(type._classReference!, type) != null)) {
+          // The name of a type: X.681 annex C wants a class.
+          throw _error(
+              'INSTANCE OF needs an information object class: ${type._instanceOf} is a type.',
+              type);
+        } else if (type._classFieldPath == '&id') {
+          // A class that is not there (of a module not given), or without &id and &Type.
+          _warn(
+              'INSTANCE OF ${type._instanceOf} is not supported: its values are kept as plain nodes.',
+              type);
+        }
+        type.definedBy = null;
+        type._atComponents = null;
+        continue;
+      }
+      type.classField = field;
+      if (type._tableStart >= 0) {
+        try {
+          type.objectSet = _tableSet(type, objectClass!);
+        } catch (ex) {
+          if (ex is! Asn1SchemaException) rethrow;
+          _warn(
+              'The table constraint of $written is not supported (${_trimEnd(ex.message, '.')}): ' +
+                  'its values are kept as plain nodes.',
+              type);
+        }
+      }
+      if (type.objectSet == null) {
+        type.definedBy = null;
+        type._atComponents = null;
+      }
+      if (field.kind == Asn1FieldKind.fixedTypeValue) {
+        // EXTENSION.&id: a value of the type of the field.
+        type.kind = Asn1TypeKind.reference;
+        type.referenceName = written;
+        type.target = field.type;
+        type.definedBy = null;
+        type._atComponents = null;
+      }
+    }
+  }
+
+  /// The object set of a table constraint: the one named, if it is one alone.
+  Asn1ObjectSet _tableSet(Asn1Type type, Asn1Class objectClass) {
+    final set = _Parser.parseObjectSetAt(
+        type.module, type._tableStart, null, objectClass, _diagnostics, type._environment);
+    final _same = _theSetItIs(set);
+    if (_same == set) {
+      _collectSet(set);
+    }
+    return _same;
+  }
+
+  /// { OtherSet } is OtherSet: the set a set written in place stands for, if it is one alone.
+  Asn1ObjectSet _theSetItIs(Asn1ObjectSet set) {
+    for (var guard = 0;
+        guard < 100 &&
+            set.name == null &&
+            set._elements.length == 1 &&
+            set._elements[0].isPlain &&
+            !set.isExtensible;
+        guard++) {
+      final only = set._elements[0];
+      final other = only.objectSet ??
+          (only._reference != null
+              ? _findNamed(only._reference!, set.module, (m) => m.objectSets)
+              : null);
+      if (other == null) {
+        break;
+      }
+      set = other;
+    }
+    return set;
+  }
+
+  final _identities = Map<Object, int>();
+
+  /// What tells an argument from another: two uses with the same arguments are one type.
+  String _argumentKey(_Argument argument, Asn1Module use) {
+    Object? thing = argument.object ?? argument.objectClass;
+    if (argument.type != null) {
+      // Through the parameters of the types it is written in, to the type first given.
+      var type = argument.type;
+      while (type!.kind == Asn1TypeKind.reference &&
+          type.target != null &&
+          type.tag == null &&
+          type.constraint == null) {
+        type = type.target;
+      }
+      if (type.kind == Asn1TypeKind.reference &&
+          type.tag == null &&
+          type.constraint == null &&
+          type._argumentsStart < 0) {
+        return 'type ${type.module.name}:${type.referenceModule ?? ''}.${type.referenceName ?? ''}';
+      }
+      if (type.kind != Asn1TypeKind.reference &&
+          type.tag == null &&
+          type._parsedComponents.isEmpty &&
+          type.elementType == null &&
+          type.namedNumbers.isEmpty) {
+        // BOOLEAN, UTF8String (SIZE (1..8)): written again, it is the same type.
+        return 'plain ${type.module.name}:$type ${type.constraint ?? ''}';
+      }
+      thing = type;
+    }
+    if (thing == null) {
+      // Values and object sets: as written, in the module they are written in.
+      return '${use.name}:${argument.text}';
+    }
+    var id = _identities[thing];
+    if (id == null) {
+      id = _identities.length;
+      _identities[thing] = id;
+    }
+    return '#$id';
+  }
+
+  String _keyOf(_ParameterizedType definition, List<_Argument> parameters, Asn1Module use) {
+    return '${definition.module.name}.${definition.name}: ${parameters.map((a) => _argumentKey(a, use)).join(' , ')}';
+  }
+
+  /// What a use gives for the parameters of a parameterized type, object or object set.
+  List<_Argument> _readArguments(_ParameterizedType definition, Asn1Module use, int argumentsStart,
+      Map<String, _Argument>? environment) {
+    final schema = _schema;
+    final List<_ParameterKind> kinds = [];
+    final List<Asn1Class?> classes = [];
+    for (final parameter in definition.parameters) {
+      final objectClass = parameter.governor != null
+          ? _findClass(parameter.governor!, parameter.governorModule, definition.module)
+          : null;
+      final lower = _isLower(parameter.name[0]);
+      // Type:Name with a capital letter is a set of values of the type; not if the governor
+      // comes from a module that is not given, where it can be a class.
+      bool unknown;
+      if (parameter.governor != null && parameter.governorModule == null) {
+        final from = definition.module.imports[parameter.governor];
+        unknown = from != null && schema.getModule(from) == null;
+      } else {
+        unknown =
+            parameter.governorModule != null && schema.getModule(parameter.governorModule!) == null;
+      }
+      classes.add(objectClass);
+      kinds.add(!parameter.hasGovernor
+          ? (lower ? _ParameterKind.unsupported : _ParameterKind.type)
+          : objectClass != null
+              ? (lower ? _ParameterKind.object : _ParameterKind.objectSet)
+              : lower
+                  ? _ParameterKind.value
+                  : unknown
+                      ? _ParameterKind.unsupported
+                      : _ParameterKind.valueSet);
+    }
+    final given = _Parser.parseArgumentsAt(
+        use,
+        argumentsStart,
+        definition.parameters,
+        kinds,
+        classes,
+        environment,
+        (name, qualifier) => _classIn(environment, name, qualifier, use),
+        _diagnostics);
+    for (final argument in given) {
+      if (argument.objectSet != null) {
+        argument.objectSet = _theSetItIs(argument.objectSet!);
+      }
+    }
+    for (final argument in given) {
+      if (argument._reference != null) {
+        argument.object = _findNamed(argument._reference!, use, (m) => m.objects);
+        if (argument.object == null) {
+          throw Asn1SchemaException('${argument._reference} is not available.', use.name, 0, 0);
+        }
+      }
+    }
+    // Sets and objects written in place for a parameter are read like the others.
+    _collectArguments(given);
+    return given;
+  }
+
+  void _collectArguments(List<_Argument> given) {
+    for (final argument in given) {
+      if (argument.objectSet != null && !_allSets.contains(argument.objectSet)) {
+        _collectSet(argument.objectSet!);
+      }
+      if (argument.object != null &&
+          argument._reference == null &&
+          !_allObjects.contains(argument.object)) {
+        _collect(argument.object!);
+      }
+    }
+  }
+
+  static Map<String, _Argument> _environmentOf(
+      _ParameterizedType definition, List<_Argument> given) {
+    final environment = Map<String, _Argument>();
+    for (var i = 0; i < given.length; i++) {
+      environment[definition.parameters[i].name] = given[i];
+    }
+    return environment;
+  }
+
+  // ---------------------------------------------------------------
+  // Parameterized classes and values (X.683).
+  // ---------------------------------------------------------------
+
+  // A parameterized class, or value, with what is given for its parameters: read once.
+  final _classInstances = Map<String, Asn1Class>();
+  final _valueInstances = Map<String, Asn1ValueAssignment>();
+
+  /// CLASS{...}: the parameterized class, read with what is given for its parameters. Null if no
+  /// parameterized class has that name.
+  Asn1Class? _classInstance(String name, String? qualifier, Asn1Module module, int argumentsStart,
+      Map<String, _Argument>? environment) {
+    final definition = _findNamed(
+        qualifier != null ? '$qualifier.$name' : name, module, (m) => m._parameterizedClasses);
+    if (definition == null) {
+      return null;
+    }
+    final given = _readArguments(definition, module, argumentsStart, environment);
+    final key = _keyOf(definition, given, module);
+    final known = _classInstances[key];
+    if (known != null) {
+      return known;
+    }
+    if (_classInstances.length >= _maxExpansions) {
+      throw Asn1SchemaException('Parameterized classes expanded more than $_maxExpansions times.',
+          module.name, definition.line, definition.column);
+    }
+    final instance = _Parser.parseClassAt(definition.module, definition._bodyStart, definition.name,
+        _Resolver._environmentOf(definition, given), _diagnostics);
+    for (final field in instance.fields) {
+      _classifyField(field, definition.module);
+    }
+    _classInstances[key] = instance;
+    return instance;
+  }
+
+  /// name{...}: the parameterized value, read with what is given for its parameters. Null if no
+  /// parameterized value has that name.
+  Asn1ValueAssignment? _valueInstance(Asn1Value use, Asn1Module module) {
+    final definition = _findNamed(use.text, module, (m) => m._parameterizedValues);
+    if (definition == null) {
+      return null;
+    }
+    final given = _readArguments(definition, module, use._argumentsStart, use._environment);
+    final key = _keyOf(definition, given, module);
+    final known = _valueInstances[key];
+    if (known != null) {
+      return known;
+    }
+    if (_valueInstances.length >= _maxExpansions) {
+      throw _errorAt(
+          'Parameterized values expanded more than $_maxExpansions times: ${use.text}{...} never ends.',
+          use,
+          module);
+    }
+    final read = _Parser.parseValueDefinitionAt(definition.module, definition._bodyStart,
+        _Resolver._environmentOf(definition, given), _diagnostics);
+    _walk(read.type, (t) => _linkReference(t));
+    _walk(read.type, (t) => _expand(t));
+    _walk(read.type, (t) => _finish(t));
+    final instance =
+        Asn1ValueAssignment._(definition.name, read.type, read.value, definition.module);
+    _valueInstances[key] = instance;
+    return instance;
+  }
+
+  /// The value a name in a value stands for: a value of the modules, or a parameterized value with
+  /// what is given for its parameters.
+  Asn1ValueAssignment? _referencedValue(Asn1Value reference, Asn1Module module) {
+    return reference._argumentsStart >= 0
+        ? _valueInstance(reference, module)
+        : _findValue(reference.text, module);
+  }
+
+  // ---------------------------------------------------------------
+  // Parameterized objects and object sets (X.683).
+  // ---------------------------------------------------------------
+
+  // A parameterized object or object set with what is given for its parameters: read once.
+  final _objectInstances = Map<String, Object /*Asn1Object | Asn1ObjectSet*/ >();
+  var _checkedSets = 0;
+
+  /// Name{...} in the object sets read so far: the object or the set, read with what is given for the parameters.
+  void _expandParameterizedObjects() {
+    for (; _checkedSets < _allSets.length; _checkedSets++) {
+      final set = _allSets[_checkedSets];
+      for (final element in set._elements.expand((e) => [...e.all()])) {
+        if (element._argumentsStart < 0 ||
+            element.object != null ||
+            element.objectSet != null ||
+            element._reference == null) {
+          continue;
+        }
+        final definition =
+            _findNamed(element._reference!, set.module, (m) => m._parameterizedObjects);
+        if (definition == null) {
+          continue; // reported when the objects of the set are put together
+        }
+        if (_objectInstances.length >= _maxExpansions) {
+          throw Asn1SchemaException(
+              'Parameterized objects expanded more than $_maxExpansions times: ${element._reference}{...} never ends.',
+              set.module.name,
+              element.line,
+              element.column);
+        }
+        try {
+          final given =
+              _readArguments(definition, set.module, element._argumentsStart, element._environment);
+          final environment = _Resolver._environmentOf(definition, given);
+          final objectClass = _classIn(
+              environment, definition.governor!, definition.governorModule, definition.module);
+          if (objectClass == null) {
+            throw Asn1SchemaException('${definition.governor} is not a class.', set.module.name,
+                element.line, element.column);
+          }
+          final key = _keyOf(definition, given, set.module);
+          var instance = _objectInstances[key];
+          if (instance == null) {
+            if (definition.isSet) {
+              final read = _Parser.parseObjectSetAt(definition.module, definition._bodyStart, null,
+                  objectClass, _diagnostics, environment);
+              _collectSet(read);
+              instance = read;
+            } else {
+              final read = _Parser.parseObjectAt(definition.module, definition._bodyStart, null,
+                  objectClass, _diagnostics, environment);
+              _collect(read);
+              instance = read;
+            }
+            _objectInstances[key] = instance;
+          }
+          element.objectSet = instance is Asn1ObjectSet ? instance : null;
+          element.object = instance is Asn1Object ? instance : null;
+        } catch (ex) {
+          if (ex is! Asn1SchemaException) rethrow;
+          _diagnostics.add(Asn1Diagnostic._(
+              'Parameterized ${element._reference}{...} is not supported (${_trimEnd(ex.message, '.')}): ' +
+                  'left out of the object set${set.name != null ? ' ' + set.name! : ''}.',
+              set.module.name,
+              element.line,
+              element.column));
+          element._reference = null;
+          element._argumentsStart = -1;
+          element.union = []; // nothing
+        }
+      }
+    }
+  }
+
+  /// The type, read with what the use gives for the parameters; the one already read, if the same
+  /// was given before.
+  Asn1Type _instantiate(Asn1Type use, _ParameterizedType definition) {
+    final given = _readArguments(definition, use.module, use._argumentsStart, use._environment);
+    final key = _keyOf(definition, given, use.module);
+    final known = _instances[key];
+    if (known != null) {
+      return known;
+    }
+    final environment = _Resolver._environmentOf(definition, given);
+    final instance = definition.isValueSet
+        ? _Parser.parseValueSetTypeAt(
+            definition.module, definition._bodyStart, _diagnostics, environment)
+        : _Parser.parseTypeAt(definition.module, definition._bodyStart, environment, _diagnostics);
+    instance.name = definition.name;
+    instance._argumentNames = _argumentNames(given);
+    _instances[key] = instance;
+    _collectArguments(given);
+    return instance;
+  }
+
+  /// "Name Governor ::= { ... }" where the governor is a type that is there: the value set as a
+  /// type. Null if the governor is not a type (a class of a module not given, a name that is not
+  /// defined).
+  Asn1Type? _valueSetType(Asn1Module module, _PendingSet pending) {
+    try {
+      final type = _Parser.parseValueSetTypeAt(module, pending.governorStart, _diagnostics);
+      var governor = type;
+      while (governor.kind == Asn1TypeKind.reference && governor.target != null) {
+        governor = governor.target!;
+      }
+      if (governor.kind == Asn1TypeKind.reference) {
+        final found = _lookup(governor);
+        if (found == null || found.kind == Asn1TypeKind.openType) {
+          return null;
+        }
+      }
+      return type;
+    } catch (ex) {
+      if (ex is! Asn1SchemaException) rethrow;
+      return null;
+    }
+  }
+
+  void _collect(Asn1Object item) {
+    _allObjects.add(item);
+    for (final setting in item.settings) {
+      if (setting.object != null) _collect(setting.object!);
+      if (setting.objectSet != null) _collectSet(setting.objectSet!);
+    }
+  }
+
+  void _collectSet(Asn1ObjectSet set) {
+    _allSets.add(set);
+    for (final top in set._elements) {
+      for (final element in top.all()) {
+        if (element.object != null && !_allObjects.contains(element.object)) {
+          _collect(element.object!);
+        }
+      }
+    }
+  }
+
+  /// The types the objects give for their type fields.
+  List<Asn1Type> _objectTypes() {
+    final List<Asn1Type> types = [];
+    for (final item in _allObjects) {
+      for (final setting in item.settings) {
+        if (setting.type != null) types.add(setting.type!);
+      }
+    }
+    return types;
+  }
+
+  T? _findNamed<T>(
+      String name, Asn1Module module, Map<String, T> Function(Asn1Module module) table) {
+    final dot = name.indexOf('.');
+    if (dot > 0) {
+      final other = _schema.getModule(name.substring(0, dot));
+      return other != null ? table(other)[name.substring(dot + 1)] : null;
+    }
+    final local = table(module)[name];
+    if (local != null) {
+      return local;
+    }
+    final from = module.imports[name];
+    final source = from != null ? _schema.getModule(from) : null;
+    return source != null ? table(source)[name] : null;
+  }
+
+  /// References between objects and sets, the values of the fields, the objects of each set.
+  void _linkObjects() {
+    for (final item in _allObjects) {
+      for (final setting in item.settings) {
+        if (setting._reference != null) {
+          if (setting.field.kind == Asn1FieldKind.object) {
+            setting.object = _findNamed(setting._reference!, item.module, (m) => m.objects);
+          } else {
+            setting.objectSet = _findNamed(setting._reference!, item.module, (m) => m.objectSets);
+          }
+          if (setting.object == null && setting.objectSet == null) {
+            // Not defined, skipped, or of a module that was not given.
+            _diagnostics.add(Asn1Diagnostic._(
+                '${setting._reference}, given for &${setting.name}, is not available: the field is left empty.',
+                item.module.name,
+                setting.line,
+                setting.column));
+          }
+        } else if (setting.value != null &&
+            (setting.field.kind == Asn1FieldKind.fixedTypeValue ||
+                setting.field.kind == Asn1FieldKind.variableTypeValue)) {
+          _resolveSetting(item, setting);
+        }
+      }
+    }
+    final done = Set<Asn1ObjectSet>();
+    for (final set in _allSets) {
+      _flatten(set, done, Set());
+    }
+  }
+
+  void _resolveSetting(Asn1Object item, Asn1FieldSetting setting) {
+    // The type of the value: the one of the field, or the one the object gives for the field
+    // that holds it.
+    final type = (setting.field.kind == Asn1FieldKind.fixedTypeValue
+        ? setting.field.type?.resolve()
+        : item.get(setting.field.typeField!)?.type?.resolve());
+    final value = setting.value!;
+    try {
+      if (type?.kind == Asn1TypeKind.objectIdentifier || type?.kind == Asn1TypeKind.relativeOid) {
+        value.objectIdentifier ??=
+            _oid(value, item.module, Set(), type!.kind == Asn1TypeKind.relativeOid);
+      } else if (type?.kind == Asn1TypeKind.integer || type?.kind == Asn1TypeKind.enumerated) {
+        value.number ??= _integerValue(value, item.module, Set(), type);
+      }
+    } catch (ex) {
+      if (ex is! _MissingModuleValue) rethrow;
+      // Reported by the missing module diagnostic.
+    }
+  }
+
+  List<Asn1Object> _flatten(
+      Asn1ObjectSet set, Set<Asn1ObjectSet> done, Set<Asn1ObjectSet> visiting) {
+    if (done.contains(set)) {
+      return set.objects;
+    }
+    if (visiting.contains(set)) {
+      throw Asn1SchemaException(
+          'Object set ${set.name} refers back to itself.', set.module.name, set.line, set.column);
+    }
+    visiting.add(set);
+    final List<Asn1Object> objects = [];
+    final seen = Set<Asn1Object>();
+    for (final element in set._elements) {
+      for (final item in _evaluate(element, set, done, visiting)) {
+        if (item.objectClass != set.objectClass) {
+          throw Asn1SchemaException(
+              '${item.name ?? 'An object'} is of class ${item.objectClass.name}, not ${set.objectClass.name}.',
+              set.module.name,
+              element.line,
+              element.column);
+        }
+        if (!seen.contains(item)) {
+          seen.add(item);
+          objects.add(item);
+        }
+      }
+    }
+    set.objects = objects;
+    visiting.remove(set);
+    done.add(set);
+    return objects;
+  }
+
+  /// The objects of an element of a set: an object, the objects of a set, or those of the elements
+  /// it is made of, joined (UNION), in common (INTERSECTION), taken away (EXCEPT).
+  List<Asn1Object> _evaluate(_ObjectSetElement element, Asn1ObjectSet set, Set<Asn1ObjectSet> done,
+      Set<Asn1ObjectSet> visiting) {
+    List<Asn1Object> result = [];
+    final leftOut = set.name != null ? ' ' + set.name! : '';
+    final add = (Asn1Object item) {
+      if (!result.any((o) => _same(o, item))) result.add(item);
+    };
+    if (element.allOfClass) {
+      // ALL: the objects of the class that have a name in the modules given. Others can be met
+      // too: the set is open, like one with "...".
+      for (final item in _allObjects) {
+        if (item.name != null && item.objectClass == set.objectClass) add(item);
+      }
+      set.isExtensible = true;
+    } else if (element.union != null) {
+      for (final part in element.union!) {
+        for (final item in _evaluate(part, set, done, visiting)) {
+          add(item);
+        }
+      }
+    } else if (element.intersection != null) {
+      result = _evaluate(element.intersection![0], set, done, visiting);
+      for (final part in element.intersection!.sublist(1)) {
+        final other = _evaluate(part, set, done, visiting);
+        result = result.where((o) => other.any((x) => _same(x, o))).toList();
+      }
+    } else if (element.object != null) {
+      result.add(element.object!);
+    } else if (element.objectSet != null) {
+      result.addAll(_flatten(element.objectSet!, done, visiting));
+      set.isExtensible = set.isExtensible || element.objectSet!.isExtensible;
+    } else {
+      final named = element._argumentsStart < 0
+          ? _findNamed(element._reference!, set.module, (m) => m.objects)
+          : null;
+      final inner = element._argumentsStart < 0 && named == null
+          ? _findNamed(element._reference!, set.module, (m) => m.objectSets)
+          : null;
+      if (named != null) {
+        final fieldKind =
+            element.field != null ? named.objectClass.getField(element.field!)?.kind : null;
+        if (element.field == null) {
+          result.add(named);
+        } else if (fieldKind != Asn1FieldKind.object && fieldKind != Asn1FieldKind.objectSet) {
+          _diagnostics.add(Asn1Diagnostic._(
+              '${element._reference}.&${element.field} is not an object or an object set: left out of the object set$leftOut.',
+              set.module.name,
+              element.line,
+              element.column));
+        } else {
+          final given = named.get(element.field!);
+          if (given != null) {
+            // object.&field: the object, or the objects of the set, given for the field.
+            if (given.object != null) result.add(given.object!);
+            if (given.objectSet != null) result.addAll(_flatten(given.objectSet!, done, visiting));
+          }
+        }
+      } else if (inner != null) {
+        result.addAll(_flatten(inner, done, visiting));
+        set.isExtensible =
+            set.isExtensible || inner.isExtensible; // objects not listed can be met in it too
+      } else {
+        // Not defined, skipped, or of a module that was not given.
+        _diagnostics.add(Asn1Diagnostic._(
+            '${element._reference}${element._argumentsStart >= 0 ? '{...}' : ''} is not available: ' +
+                'left out of the object set$leftOut.',
+            set.module.name,
+            element.line,
+            element.column));
+      }
+    }
+    if (element.except != null) {
+      final without = _evaluate(element.except!, set, done, visiting);
+      result = result.where((o) => !without.any((x) => _same(x, o))).toList();
+    }
+    return result;
+  }
+
+  /// X.681 9.9, 9.11: a field followed by the name of a class is an object field (lower case) or an
+  /// object set field (upper case).
+  void _classifyField(Asn1ClassField field, Asn1Module module) {
+    final reference = field.type;
+    if (reference == null || reference.kind != Asn1TypeKind.reference || reference.tag != null) {
+      return;
+    }
+    final name = reference.referenceName!;
+    final found = _findClass(name, reference.referenceModule, module);
+    if (found == null) {
+      return;
+    }
+    field.kind =
+        field.kind == Asn1FieldKind.valueSet ? Asn1FieldKind.objectSet : Asn1FieldKind.object;
+    field.className = name;
+    field.objectClass = found;
+    field.type = null;
+  }
+
+  /// Visits a type and the types inside it (not through references), once per pass.
+  void _walk(Asn1Type root, void Function(Asn1Type type) action) {
+    final stack = [root];
+    final seen = Set<Asn1Type>();
+    while (stack.isNotEmpty) {
+      final t = stack.removeLast();
+      if (seen.contains(t)) continue;
+      seen.add(t);
+      action(t);
+      for (final c in t._parsedComponents) {
+        stack.add(c.type);
+      }
+      for (final c in t.components) {
+        stack.add(c.type);
+      }
+      if (t.elementType != null) stack.add(t.elementType!);
+      if (t.contained != null) stack.add(t.contained!);
+      if (t.kind == Asn1TypeKind.reference && t.target != null && t.target!.name == null) {
+        stack.add(t.target!);
+      }
+    }
+  }
+
+  // --- 1. References ---
+
+  void _linkReference(Asn1Type type) {
+    if (type.kind != Asn1TypeKind.reference || type.target != null) {
+      return;
+    }
+    if (type._selection != null) {
+      type.target = _selected(type);
+      return;
+    }
+    type.target = _lookup(type);
+  }
+
+  /// identifier < Type (X.680 30): the type of that alternative of the CHOICE, with its tag. An
+  /// open type if the CHOICE can't be resolved.
+  Asn1Type _selected(Asn1Type type) {
+    _walk(type._selectionOf!, (t) => _linkReference(t));
+    var choice = type._selectionOf;
+    for (var guard = 0;
+        choice != null && choice.kind == Asn1TypeKind.reference && guard < 1000;
+        guard++) {
+      choice = choice.target;
+    }
+    if (choice == null ||
+        choice.kind == Asn1TypeKind.openType ||
+        choice.kind == Asn1TypeKind.reference) {
+      return _unsupported(type.referenceName!, type); // of a module not given: reported there
+    }
+    if (choice.kind != Asn1TypeKind.choice) {
+      throw _error(
+          '${type._selectionOf} is not a CHOICE: ${type.referenceName} selects nothing.', type);
+    }
+    final alternative = choice._parsedComponents.find((c) => c.name == type._selection);
+    if (alternative == null) {
+      throw _error('${type._selection} is not an alternative of ${type._selectionOf}.', type);
+    }
+    return alternative.type;
+  }
+
+  Asn1Type? _lookup(Asn1Type reference) {
+    final module = reference.module;
+    final name = reference.referenceName!;
+    if (reference.referenceModule != null) {
+      final other = _schema.getModule(reference.referenceModule!);
+      if (other == null) {
+        _warn(
+            'Module ${reference.referenceModule} is not given: ${reference.referenceModule}.$name can\'t be resolved.',
+            reference);
+        return null;
+      }
+      final t = other.types[name];
+      if (t == null) {
+        throw _error('Type $name is not defined in module ${other.name}.', reference);
+      }
+      return t;
+    }
+    final local = module.types[name];
+    if (local != null) {
+      return local;
+    }
+    if (module._unsupportedNames.contains(name)) {
+      return _unsupported(name, reference);
+    }
+    final from = module.imports[name];
+    if (from != null) {
+      final other = _schema.getModule(from);
+      if (other == null) {
+        return null; // reported once per module
+      }
+      final imported = other.types[name];
+      if (imported != null) {
+        return imported;
+      }
+      if (other._unsupportedNames.contains(name) || _isBuiltinClass(name)) {
+        return _unsupported(name, reference);
+      }
+      final builtinImported = _builtin(name, reference);
+      if (builtinImported == null) {
+        throw _error('Type $name is imported from $from, but $from doesn\'t define it.', reference);
+      }
+      return builtinImported;
+    }
+    if (_isBuiltinClass(name)) {
+      return _unsupported(
+          name, reference); // built-in information object classes (X.681 annex A, B)
+    }
+    final found = _builtin(name, reference);
+    if (found == null) {
+      throw _error('Type $name is not defined.', reference);
+    }
+    return found;
+  }
+
+  /// Useful and character string types written as type references (X.680 41, 45, 46, 47).
+  Asn1Type? _builtin(String name, Asn1Type at) {
+    final universal = _builtinTypes[name];
+    if (universal == null) {
+      return null;
+    }
+    final type = Asn1Type._(
+        _timeTypes.contains(universal) ? Asn1TypeKind.time : Asn1TypeKind.characterString,
+        at.module,
+        at.line,
+        at.column);
+    type.universalType = universal;
+    type.name = name;
+    return type;
+  }
+
+  // --- 2. COMPONENTS OF, automatic tagging ---
+
+  void _expand(Asn1Type type) {
+    if (type.kind != Asn1TypeKind.sequence &&
+        type.kind != Asn1TypeKind.set &&
+        type.kind != Asn1TypeKind.choice) {
+      return;
+    }
+    if (_expanded.contains(type)) {
+      return;
+    }
+    if (_expanding.contains(type)) {
+      throw _error('COMPONENTS OF refers back to the type itself.', type);
+    }
+    _expanding.add(type);
+    final List<Asn1Component> components = [];
+    for (final c in type._parsedComponents) {
+      if (c._componentsOf == null) {
+        components.add(c);
+        continue;
+      }
+      final of = c._componentsOf!.resolve();
+      if (of == null) {
+        _warn("COMPONENTS OF a type that can't be resolved: no components included.",
+            c._componentsOf!);
+        continue;
+      }
+      if (of.kind != type.kind) {
+        final kind = type.kind.label;
+        throw _error('COMPONENTS OF in a $kind must refer to a $kind.', c._componentsOf!);
+      }
+      _expand(of);
+      // X.690 25.5: only the root components are included, as copies (they may be re-tagged).
+      for (final included in of.components) {
+        if (!included.isExtensionAddition) {
+          components.add(included._withType(included.type._clone(), c.isExtensionAddition));
+        }
+      }
+    }
+    // X.680 25.3: AUTOMATIC TAGS tags the components [0], [1]... if none of the root components
+    // written in this type has a tag.
+    if (type.module.tagDefault == Asn1TagDefault.automatic &&
+        !type._parsedComponents
+            .any((c) => c._componentsOf == null && !c.isExtensionAddition && c.type.tag != null)) {
+      var number = 0;
+      final ordered = [
+        ...components.where((c) => !c.isExtensionAddition),
+        ...components.where((c) => c.isExtensionAddition)
+      ];
+      for (final c in ordered) {
+        final tagged = c.type.tag != null ? c.type._clone() : c.type;
+        if (tagged != c.type) c.type = tagged;
+        tagged.tag = Tag.context(number++);
+        tagged._writtenTagMode = null;
+        tagged.tagMode = null;
+      }
+    }
+    // COMPONENTS OF can bring in a second component without a name: it is named as one written here.
+    _nameUnnamed(components);
+    type.components = components;
+    _expanding.remove(type);
+    _expanded.add(type);
+  }
+
+  // --- 3. Tag modes, named numbers ---
+
+  void _finish(Asn1Type type) {
+    if (type.tag != null && type.tagMode == null) {
+      final choiceLike = _isUntaggedChoiceLike(type);
+      if (type._writtenTagMode == Asn1TagMode.implicit && choiceLike) {
+        _warn(
+            "IMPLICIT can't be used on an untagged CHOICE, ANY or open type (X.680 31.2.9): taken as EXPLICIT.",
+            type);
+        type.tagMode = Asn1TagMode.explicit;
+      } else if (type._writtenTagMode != null) {
+        type.tagMode = type._writtenTagMode;
+      } else {
+        // X.680 31.2.7: in IMPLICIT and AUTOMATIC modules, tags are implicit unless the tagged
+        // type is an untagged CHOICE, ANY or open type.
+        type.tagMode = type.module.tagDefault == Asn1TagDefault.explicit || choiceLike
+            ? Asn1TagMode.explicit
+            : Asn1TagMode.implicit;
+      }
+    }
+    if (type.module.extensibilityImplied &&
+        (type.kind == Asn1TypeKind.sequence ||
+            type.kind == Asn1TypeKind.set ||
+            type.kind == Asn1TypeKind.choice ||
+            type.kind == Asn1TypeKind.enumerated)) {
+      type.isExtensible = true;
+    }
+    if (type.namedNumbers.isNotEmpty) {
+      _resolveNamedNumbers(type);
+    }
+  }
+
+  final _checkedChoices = Set<Asn1Type>();
+
+  void _checkChoiceNesting(Asn1Type type) {
+    if (type.kind == Asn1TypeKind.choice) {
+      _checkChoice(type, Set(), type);
+    }
+  }
+
+  /// Follows the alternatives that are untagged CHOICEs (directly or through references).
+  void _checkChoice(Asn1Type choice, Set<Asn1Type> path, Asn1Type root) {
+    if (_checkedChoices.contains(choice)) return;
+    if (path.contains(choice)) {
+      throw _error("A CHOICE can't be an alternative of itself without a tag.", root);
+    }
+    path.add(choice);
+    if (path.length > _maxChoiceNesting) {
+      throw _error('Untagged CHOICEs nested more than $_maxChoiceNesting levels.', root);
+    }
+    for (final alternative in choice.components) {
+      Asn1Type? t = alternative.type;
+      for (var guard = 0; t != null && t.tag == null && guard < 1000; guard++) {
+        if (t.kind == Asn1TypeKind.choice) {
+          _checkChoice(t, path, root);
+          break;
+        }
+        t = t.kind == Asn1TypeKind.reference ? t.target : null;
+      }
+    }
+    path.remove(choice);
+    _checkedChoices.add(choice);
+  }
+
+  void _resolveNamedNumbers(Asn1Type type) {
+    final used = Set<BigInt>();
+    for (final n in type.namedNumbers) {
+      if (n.value == null) continue;
+      BigInt? number;
+      try {
+        number = _integerValue(n.value!, type.module, Set());
+      } catch (ex) {
+        if (ex is! _MissingModuleValue) rethrow;
+        number = null;
+      }
+      if (number == null &&
+          n.value!.kind == Asn1ValueKind.identifier &&
+          _fromMissingModule(n.value!.text, type.module)) {
+        _warn('${n.name}: ${n.value} comes from a module that is not given: numbered 0.', type);
+        number = BigInt.zero;
+      }
+      if (number == null) {
+        throw _error('${n.name}: ${n.value} is not an INTEGER value.', type);
+      }
+      n.number = number;
+      used.add(number);
+    }
+    // X.680 20.3: ENUMERATED items without a number get the lowest numbers not used.
+    var next = BigInt.zero;
+    var maxRoot = -BigInt.one;
+    for (final u in used) {
+      if (u > maxRoot) maxRoot = u;
+    }
+    for (final n in type.namedNumbers) {
+      if (n.value != null) continue;
+      if (n.isExtensionAddition && maxRoot + BigInt.one > next) {
+        next = maxRoot + BigInt.one;
+      }
+      while (used.contains(next)) {
+        next += BigInt.one;
+      }
+      n.number = next;
+      used.add(next);
+      if (!n.isExtensionAddition && next > maxRoot) maxRoot = next;
+    }
+  }
+
+  // --- 4. Values ---
+
+  final _resolved = Set<Asn1ValueAssignment>();
+
+  void _resolveValueAssignment(Asn1ValueAssignment assignment, Set<Asn1ValueAssignment> visiting) {
+    if (_resolved.contains(assignment)) {
+      return;
+    }
+    if (visiting.contains(assignment)) {
+      throw _errorAt(
+          'Value ${assignment.name} refers back to itself.', assignment.value, assignment.module);
+    }
+    visiting.add(assignment);
+    if (visiting.length > _maxValueNesting) {
+      visiting.remove(assignment);
+      throw _errorAt(
+          'Values that refer to other values, more than $_maxValueNesting levels: ${assignment.name} never ends.',
+          assignment.value,
+          assignment.module);
+    }
+    try {
+      final type = assignment.type.resolve();
+      final value = assignment.value;
+      if (type?.kind == Asn1TypeKind.objectIdentifier || type?.kind == Asn1TypeKind.relativeOid) {
+        value.objectIdentifier ??=
+            _oid(value, assignment.module, visiting, type!.kind == Asn1TypeKind.relativeOid);
+      } else if (type?.kind == Asn1TypeKind.integer || type?.kind == Asn1TypeKind.enumerated) {
+        value.number ??= _integerValue(value, assignment.module, visiting, type);
+      }
+    } catch (ex) {
+      if (ex is! _MissingModuleValue) rethrow;
+      // Reported by the missing module diagnostic: objectIdentifier and number stay null.
+    } finally {
+      visiting.remove(assignment);
+      _resolved.add(assignment);
+    }
+  }
+
+  /// True if the name is imported from a module that was not given (or is Module.value of one).
+  bool _fromMissingModule(String name, Asn1Module module) {
+    final dot = name.indexOf('.');
+    if (dot > 0) {
+      return _schema.getModule(name.substring(0, dot)) == null;
+    }
+    final from = module.imports[name];
+    return !module.values.containsKey(name) && from != null && _schema.getModule(from) == null;
+  }
+
+  Asn1ValueAssignment _findValueOrThrow(Asn1Value at, String name, Asn1Module module) {
+    final found = _findValue(name, module);
+    if (found != null) return found;
+    if (_fromMissingModule(name, module)) throw _MissingModuleValue();
+    throw _errorAt('Value $name is not defined.', at, module);
+  }
+
+  void _resolveDefaults(Asn1Type type) {
+    for (final c in type.components) {
+      final value = c.defaultValue;
+      if (value == null || value.number != null) continue;
+      final t = c.type.resolve();
+      if (t?.kind == Asn1TypeKind.integer || t?.kind == Asn1TypeKind.enumerated) {
+        value.number = _integerValue(value, type.module, Set(), t);
+      } else if (t?.kind == Asn1TypeKind.objectIdentifier &&
+          (value.kind == Asn1ValueKind.braces || value.kind == Asn1ValueKind.identifier)) {
+        value.objectIdentifier = _tryOid(value, type.module, true);
+      } else if (_isStructuredDefault(t)) {
+        _linkReferences(value, type.module, 0);
+      }
+    }
+  }
+
+  /// The names in a DEFAULT value that are value assignments: what they refer to is kept with them.
+  void _linkReferences(Asn1Value value, Asn1Module module, int depth) {
+    if (depth > _maxValueNesting) return;
+    if (value.kind == Asn1ValueKind.identifier) {
+      final assignment = value._referenced == null && value._argumentsStart < 0
+          ? _findValue(value.text, module)
+          : null;
+      if (assignment != null) {
+        _resolveValueAssignment(assignment, Set());
+        value._referenced = assignment;
+        _linkReferences(assignment.value, assignment.module, depth + 1);
+      }
+      return;
+    }
+    for (final inner in value.elements) {
+      _linkReferences(inner, module, depth + 1);
+    }
+  }
+
+  /// INTEGER value: a number, a named number of the type, or a reference to an INTEGER value.
+  BigInt? _integerValue(Asn1Value value, Asn1Module module, Set<Asn1ValueAssignment> visiting,
+      [Asn1Type? type]) {
+    if (value.number != null) return value.number;
+    if (value.kind != Asn1ValueKind.identifier) return null;
+    final named = type?.namedNumbers.find((n) => n.name == value.text);
+    if (named != null) {
+      return named.value != null ? _integerValue(named.value!, module, visiting) : named.number;
+    }
+    final assignment = _referencedValue(value, module);
+    if (assignment == null) return null;
+    _resolveValueAssignment(assignment, visiting);
+    return assignment.value.number;
+  }
+
+  Asn1ValueAssignment? _findValue(String name, Asn1Module module) {
+    return _findNamed(name, module, (m) => m.values);
+  }
+
+  String? _tryOid(Asn1Value value, Asn1Module module, bool allowReferences) {
+    try {
+      return _oid(value, module, allowReferences ? Set() : null, false);
+    } catch (ex) {
+      if (ex is Asn1SchemaException || ex is _MissingModuleValue) {
+        return null;
+      }
+      rethrow;
+    }
+  }
+
+  /// The OBJECT IDENTIFIER a value assignment was resolved to; throws if it has none.
+  String _oidOf(Asn1ValueAssignment target, String name, Asn1Value at, Asn1Module module) {
+    final found = target.value.objectIdentifier;
+    if (found != null) {
+      return found;
+    }
+    if (_fromUnresolved(target)) {
+      throw _MissingModuleValue();
+    }
+    throw _errorAt('$name is not an OBJECT IDENTIFIER value.', at, module);
+  }
+
+  /// OBJECT IDENTIFIER value { ... } (X.680 32.3): numbers, name(number), well-known names, a
+  /// reference to another OBJECT IDENTIFIER as first component.
+  String _oid(
+      Asn1Value value, Asn1Module module, Set<Asn1ValueAssignment>? visiting, bool relative) {
+    if (value.kind == Asn1ValueKind.identifier && visiting != null) {
+      // oid-value ::= other-oid-value
+      Asn1ValueAssignment? target;
+      if (value._argumentsStart >= 0) {
+        target = _valueInstance(value, module);
+        if (target == null) {
+          throw _errorAt('Parameterized value ${value.text}{...} is not defined.', value, module);
+        }
+      } else {
+        target = _findValueOrThrow(value, value.text, module);
+      }
+      _resolveValueAssignment(target, visiting);
+      return _oidOf(target, value.text, value, module);
+    }
+    if (value.kind != Asn1ValueKind.braces) {
+      throw _errorAt('Expected an OBJECT IDENTIFIER value, found $value.', value, module);
+    }
+    final List<BigInt> arcs = [];
+    for (var i = 0; i < value.elements.length; i++) {
+      final e = value.elements[i];
+      if (e.kind == Asn1ValueKind.integer && e.number != null && e.number! >= BigInt.zero) {
+        arcs.add(e.number!);
+        continue;
+      }
+      if (e.kind != Asn1ValueKind.identifier) {
+        throw _errorAt('Invalid OBJECT IDENTIFIER component $e.', e, module);
+      }
+      if (e._writtenNumber != null) {
+        arcs.add(e._writtenNumber!);
+        continue;
+      }
+      // name{...}: a parameterized value with what is given for its parameters, written here
+      // (the braces are the next element) or given for a parameter. First, it can be an OBJECT
+      // IDENTIFIER the others follow; anywhere, an INTEGER.
+      var use = e._argumentsStart >= 0 ? e : null;
+      final given = i + 1 < value.elements.length ? value.elements[i + 1] : null;
+      if (use == null &&
+          given != null &&
+          given.kind == Asn1ValueKind.braces &&
+          given._bracesStart >= 0 &&
+          _findNamed(e.text, module, (m) => m._parameterizedValues) != null) {
+        use = Asn1Value._(Asn1ValueKind.identifier, e.text, e.line, e.column);
+        use._argumentsStart = given._bracesStart;
+        use._environment = given._environment;
+        i++;
+      }
+      if (use != null && visiting != null) {
+        final instance = _valueInstance(use, module);
+        if (instance == null) {
+          throw _errorAt('Parameterized value ${e.text}{...} is not defined.', e, module);
+        }
+        _resolveValueAssignment(instance, visiting);
+        final start = instance.value.objectIdentifier;
+        final one = instance.value.number;
+        if (arcs.isEmpty && start != null) {
+          arcs.addAll(start.split('.').map(BigInt.parse));
+        } else if (one != null && one >= BigInt.zero) {
+          arcs.add(one);
+        } else {
+          throw _errorAt('${e.text}{...} is not an INTEGER value.', e, module);
+        }
+        continue;
+      }
+      if (e.elements.length == 1) {
+        // name(valuereference)
+        final number = _integerValue(e.elements[0], module, visiting ?? Set());
+        if (number == null) {
+          throw _errorAt('${e.elements[0]} is not an INTEGER value.', e, module);
+        }
+        arcs.add(number);
+        continue;
+      }
+      final root = !relative && arcs.isEmpty ? _wellKnownRoot(e.text) : null;
+      if (root != null) {
+        arcs.add(BigInt.from(root));
+        continue;
+      }
+      final second = !relative && arcs.length == 1 ? _wellKnownSecond(arcs[0], e.text) : null;
+      if (second != null) {
+        arcs.add(BigInt.from(second));
+        continue;
+      }
+      if (i == 0 && visiting != null) {
+        if (_findValue(e.text, module) == null && _fromMissingModule(e.text, module)) {
+          throw _MissingModuleValue();
+        }
+        final target = _findValueOrThrow(e, e.text, module);
+        _resolveValueAssignment(target, visiting);
+        arcs.addAll(_oidOf(target, e.text, e, module).split('.').map(BigInt.parse));
+        continue;
+      }
+      final numberValue = visiting != null ? _findValue(e.text, module) : null;
+      if (visiting != null && numberValue != null) {
+        _resolveValueAssignment(numberValue, visiting);
+        if (numberValue.value.number != null) {
+          arcs.add(numberValue.value.number!);
+          continue;
+        }
+      }
+      if (_fromMissingModule(e.text, module)) {
+        throw _MissingModuleValue();
+      }
+      throw _errorAt('Unknown OBJECT IDENTIFIER component ${e.text}.', e, module);
+    }
+    if (arcs.isEmpty || !relative && arcs.length < 2) {
+      throw _errorAt('An OBJECT IDENTIFIER needs at least two components.', value, module);
+    }
+    return arcs.join('.');
+  }
+
+  void _warn(String message, Asn1Type at) {
+    _diagnostics.add(Asn1Diagnostic._(message, at.module.name, at.line, at.column));
+  }
+
+  Asn1SchemaException _error(String message, Asn1Type at) {
+    return Asn1SchemaException(message, at.module.name, at.line, at.column);
+  }
+
+  Asn1SchemaException _errorAt(String message, Asn1Value at, Asn1Module module) {
+    return Asn1SchemaException(message, module.name, at.line, at.column);
+  }
+}
+
+/// A value depends on a module that was not given: it stays unresolved (null).
+class _MissingModuleValue extends Error {}
+
+final _maxChoiceNesting = 100;
+
+// A value that refers to a value that refers to a value: how far it is followed. A parameterized
+// value can refer to itself with other arguments, and never end.
+final _maxValueNesting = 100;
+
+const _builtinTypes = <String, UniversalTypes>{
+  'UTF8String': UniversalTypes.utf8String,
+  'NumericString': UniversalTypes.numericString,
+  'PrintableString': UniversalTypes.printableString,
+  'TeletexString': UniversalTypes.t61String,
+  'T61String': UniversalTypes.t61String,
+  'VideotexString': UniversalTypes.videotexString,
+  'IA5String': UniversalTypes.ia5String,
+  'GraphicString': UniversalTypes.graphicString,
+  'VisibleString': UniversalTypes.visibleString,
+  'ISO646String': UniversalTypes.visibleString,
+  'GeneralString': UniversalTypes.generalString,
+  'UniversalString': UniversalTypes.universalString,
+  'BMPString': UniversalTypes.bmpString,
+  'ObjectDescriptor': UniversalTypes.objectDescriptor,
+  'UTCTime': UniversalTypes.utcTime,
+  'GeneralizedTime': UniversalTypes.generalizedTime,
+  'DATE': UniversalTypes.date,
+  'TIME-OF-DAY': UniversalTypes.timeOfDay,
+  'DATE-TIME': UniversalTypes.dateTime,
+  'DURATION': UniversalTypes.duration,
+  'TIME': UniversalTypes.time,
+};
+
+const _timeTypes = <UniversalTypes>{
+  UniversalTypes.utcTime,
+  UniversalTypes.generalizedTime,
+  UniversalTypes.date,
+  UniversalTypes.timeOfDay,
+  UniversalTypes.dateTime,
+  UniversalTypes.duration,
+  UniversalTypes.time,
+};
+
+/// The types written in the fields of the classes of a module.
+List<Asn1Type> _classTypes(Asn1Module module) {
+  final List<Asn1Type> types = [];
+  for (final objectClass in module.classes.values) {
+    for (final field in objectClass.fields) {
+      if (field.type != null) types.add(field.type!);
+      if (field.defaultType != null) types.add(field.defaultType!);
+    }
+  }
+  return types;
+}
+
+/// A reference to something skipped (information object class, object set, parameterized assignment,
+/// MACRO): an open type.
+Asn1Type _unsupported(String name, Asn1Type at) {
+  final type = Asn1Type._(Asn1TypeKind.openType, at.module, at.line, at.column);
+  type.name = name;
+  return type;
+}
+
+/// The type, without its own tag, is an untagged CHOICE, ANY or open type.
+bool _isUntaggedChoiceLike(Asn1Type type) {
+  final choiceLike = (Asn1TypeKind kind) =>
+      kind == Asn1TypeKind.choice || kind == Asn1TypeKind.any || kind == Asn1TypeKind.openType;
+  if (choiceLike(type.kind)) {
+    return true;
+  }
+  var t = type.kind == Asn1TypeKind.reference ? type.target : null;
+  for (var guard = 0; t != null && guard < 1000; guard++) {
+    if (t.tag != null) return false;
+    if (t.kind != Asn1TypeKind.reference) return choiceLike(t.kind);
+    t = t.target;
+  }
+  return false;
+}
+
+/// Two objects are the same if they are one object, or have the same value in the UNIQUE field of
+/// their class (an object written in place twice).
+bool _same(Asn1Object a, Asn1Object b) {
+  if (a == b) {
+    return true;
+  }
+  final unique =
+      a.objectClass == b.objectClass ? a.objectClass.fields.find((f) => f.isUnique) : null;
+  final x = unique != null ? a.get(unique.name)?.value : null;
+  final y = unique != null ? b.get(unique.name)?.value : null;
+  return x != null &&
+      y != null &&
+      (x.objectIdentifier != null && x.objectIdentifier == y.objectIdentifier ||
+          x.number != null && x.number == y.number);
+}
+
+/// A resolved value assignment whose value stayed null because of a missing module.
+bool _fromUnresolved(Asn1ValueAssignment assignment) {
+  final kind = assignment.type.resolve()?.kind;
+  return assignment.value.objectIdentifier == null &&
+      assignment.value.number == null &&
+      (kind == null || kind == Asn1TypeKind.objectIdentifier || kind == Asn1TypeKind.relativeOid);
+}
+
+/// The names of what is given for the parameters. A class is left out when other parameters follow
+/// (the set it governs says more), and is the only name when one of them has none (a set written in
+/// place). Null if something has no name, and no class is given.
+List<String>? _argumentNames(List<_Argument> given) {
+  final List<String> names = [];
+  final className = given.find((a) => a.objectClass != null)?.objectClass!.name;
+  for (final argument in given) {
+    String? name;
+    if (argument.objectClass != null) {
+      if (given.length > 1) continue;
+      name = argument.objectClass!.name;
+    } else if (argument.type != null) {
+      final type = argument.type;
+      name = type!.kind == Asn1TypeKind.reference
+          ? (type._argumentsStart < 0 && type.tag == null ? type.referenceName : null)
+          : type.tag == null &&
+                  type._parsedComponents.isEmpty &&
+                  type.elementType == null &&
+                  type.namedNumbers.isEmpty
+              ? type.toString()
+              : null;
+    } else if (argument.value != null) {
+      name = argument.value!.kind == Asn1ValueKind.identifier ||
+              argument.value!.kind == Asn1ValueKind.integer
+          ? argument.text
+          : null;
+    } else {
+      name = argument.object?.name ?? argument.objectSet?.name;
+    }
+    if (name == null ||
+        name.isEmpty ||
+        name.split('').any((c) => !(_isLetterOrDigit(c) || c == '-' || c == ' '))) {
+      return className != null ? [className] : null;
+    }
+    names.add(name);
+  }
+  return names;
+}
+
+/// X.660 A.2 names of the root arcs.
+int? _wellKnownRoot(String name) {
+  switch (name) {
+    case 'itu-t':
+    case 'ccitt':
+    case 'itu-r':
+      return 0;
+    case 'iso':
+      return 1;
+    case 'joint-iso-itu-t':
+    case 'joint-iso-ccitt':
+      return 2;
+    default:
+      return null;
+  }
+}
+
+/// X.660 A.3 and A.4 names of the arcs under itu-t and iso.
+int? _wellKnownSecond(BigInt root, String name) {
+  final names = root == BigInt.zero
+      ? [
+          'recommendation',
+          'question',
+          'administration',
+          'network-operator',
+          'identified-organization'
+        ]
+      : root == BigInt.one
+          ? ['standard', 'registration-authority', 'member-body', 'identified-organization']
+          : const <String>[];
+  final index = names.indexOf(name);
+  return index >= 0 ? index : null;
+}
+
+/// Parameterized types that never stop expanding (A{T} ::= SEQUENCE { a A{SEQUENCE OF T} }) are
+/// refused. Real modules use each parameterized type in a few ways.
+final _maxExpansions = 10000;
+
+bool _defines(Asn1Module module, String name) {
+  return module.types.containsKey(name) ||
+      module.values.containsKey(name) ||
+      module.classes.containsKey(name) ||
+      module._parameterized.containsKey(name) ||
+      module._parameterizedObjects.containsKey(name) ||
+      module._parameterizedValues.containsKey(name) ||
+      module._parameterizedClasses.containsKey(name) ||
+      module._unsupportedNames.contains(name) ||
+      module._pendingSets.any((p) => p.name == name);
+}

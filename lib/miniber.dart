@@ -20,6 +20,31 @@ library;
 
 export 'src/bit_string.dart' show BitString;
 export 'src/errors.dart' show Asn1ParseException, UnexpectedEndOfStreamException;
+export 'src/schema.dart'
+    show
+        Asn1Choice,
+        Asn1Class,
+        Asn1ClassField,
+        Asn1Component,
+        Asn1Diagnostic,
+        Asn1Element,
+        Asn1FieldKind,
+        Asn1FieldSetting,
+        Asn1Fields,
+        Asn1Module,
+        Asn1NamedNumber,
+        Asn1Object,
+        Asn1ObjectSet,
+        Asn1Schema,
+        Asn1SchemaException,
+        Asn1SyntaxItem,
+        Asn1TagDefault,
+        Asn1TagMode,
+        Asn1Type,
+        Asn1TypeKind,
+        Asn1Value,
+        Asn1ValueAssignment,
+        Asn1ValueKind;
 export 'src/tag.dart' show Tag;
 export 'src/time.dart' show Asn1Time;
 export 'src/tree.dart'

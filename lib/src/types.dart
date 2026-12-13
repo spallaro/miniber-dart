@@ -159,6 +159,9 @@ final class DecodeOptions {
   /// These options and the others together.
   DecodeOptions operator |(DecodeOptions other) => DecodeOptions._(value | other.value);
 
+  /// These options without the others.
+  DecodeOptions without(DecodeOptions other) => DecodeOptions._(value & ~other.value);
+
   /// Whether all the flags of [flag] are among these.
   bool has(DecodeOptions flag) => (value & flag.value) == flag.value;
 

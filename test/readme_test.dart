@@ -2,7 +2,7 @@
 // Released under the terms of MIT license.
 // Please see LICENSE for more details.
 
-// The program the README shows is run, and prints what its comments say.
+// The programs the README shows are run, and print what their comments say.
 
 import 'dart:io';
 
@@ -37,10 +37,46 @@ void main() {
     ]);
   });
 
+  test('the program with a schema runs, and prints what it says', () {
+    final readme = File.fromUri(_root.resolve('README.md')).readAsStringSync();
+    final start = readme.indexOf('```dart\n', readme.indexOf('## ASN.1 modules'));
+    check(start >= 0, 'No Dart program about the modules in the README.');
+    final code = readme.substring(start + 8, readme.indexOf('\n```', start));
+    final folder = Directory.fromUri(_root.resolve('.dart_tool/readme_test/'))
+      ..createSync(recursive: true);
+    final file = File.fromUri(folder.uri.resolve('schema.dart'))..writeAsStringSync(code);
+    final result = Process.runSync(Platform.resolvedExecutable, [file.path],
+        workingDirectory: Directory.fromUri(_root).path);
+    expect(result.exitCode, 0, reason: '${result.stderr}');
+    final lines = (result.stdout as String).replaceAll('\r\n', '\n').trim().split('\n');
+    expect(lines, [
+      '36',
+      '1042',
+      'false',
+      'shipped',
+      'Ada',
+      'A-1 x 2',
+      'B-7 x 1',
+      'Item.code: the size 13 is not allowed by the constraint (SIZE (1..8)).',
+    ]);
+    // What the comments of the program say is what it prints.
+    for (final line in lines.take(5)) {
+      check(code.contains('// $line'), line);
+    }
+    check(code.contains('// ${lines.last}'), lines.last);
+  });
+
   test('what the README lists is there', () {
     final readme = File.fromUri(_root.resolve('README.md')).readAsStringSync();
     // The options of the table are those of the library.
-    for (final name in ['requireDer', 'requireCer', 'lazy', 'noCopy', 'noData']) {
+    for (final name in [
+      'requireDer',
+      'requireCer',
+      'lazy',
+      'noCopy',
+      'noData',
+      'checkConstraints'
+    ]) {
       check(readme.contains('`DecodeOptions.$name`'), name);
     }
     check(DecodeOptions.requireDer != DecodeOptions.requireCer);

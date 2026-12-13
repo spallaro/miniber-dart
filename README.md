@@ -11,8 +11,8 @@ encodings and the same errors.
 Pure Dart, no dependencies: it runs wherever Dart does, Flutter and the web included. Dart 3.5
 or later.
 
-**In development.** The nodes are here. Not here yet: ASN.1 modules and decoding with a schema,
-JSON and XML, generated code.
+**In development.** The nodes and the ASN.1 modules are here. Not here yet: JSON and XML,
+generated code.
 
 ## A quick look
 
@@ -54,6 +54,7 @@ void main() {
 | `DecodeOptions.lazy` | The inner nodes are read when they are asked for. |
 | `DecodeOptions.noCopy` | The nodes read the data where it is: it must not change afterwards. |
 | `DecodeOptions.noData` | The data holds only tags and lengths. |
+| `DecodeOptions.checkConstraints` | With a schema: the constraints of the types are checked. |
 
 `maxDepth` (64 when not given) and `maxNodes` are limits for data that is not trusted.
 
@@ -102,6 +103,79 @@ A node doesn't change: `implicit(tag)`, `explicit(tag)`, `withContents(bytes)` a
 
 `node.encode()` and `encode(nodes)` write DER; with `EncodingRules.cer` they write CER, and with
 `EncodingRules.ber` decoded nodes are written as they were read.
+
+## ASN.1 modules
+
+`Asn1Schema.parse` reads ASN.1 modules (X.680 to X.683: types, values, constraints, information
+object classes, objects and object sets, parameterized types). With a schema, data is decoded to
+values that have the names of the module, and values are encoded from maps and lists.
+
+```dart
+import 'package:miniber/miniber.dart';
+
+void main() {
+  final schema = Asn1Schema.parse([
+    """
+    Shop DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+      Order ::= SEQUENCE {
+        number   INTEGER (1..99999),
+        customer UTF8String,
+        urgent   BOOLEAN DEFAULT FALSE,
+        state    ENUMERATED { open(0), shipped(1) },
+        items    SEQUENCE OF Item
+      }
+      Item ::= SEQUENCE { code PrintableString (SIZE (1..8)), quantity INTEGER (1..MAX) }
+    END
+    """
+  ]);
+
+  final data = schema.encode('Order', {
+    'number': 1042,
+    'customer': 'Ada',
+    'state': 'shipped',
+    'items': [
+      {'code': 'A-1', 'quantity': 2},
+      {'code': 'B-7', 'quantity': 1},
+    ],
+  });
+  print(data.length); // 36
+
+  final order = schema.decode(data, 'Order',
+      options: DecodeOptions.requireDer | DecodeOptions.checkConstraints);
+  print(order.field('number')!.number); // 1042
+  print(order.field('urgent')!.boolean); // false
+  print(order.field('state')!.namedValue); // shipped
+  print(order.get('customer')!.text); // Ada
+  for (final item in order.field('items')!.items) {
+    print('${item.field('code')!.text} x ${item.field('quantity')!.integer}');
+  }
+
+  try {
+    schema.encode('Item', {'code': 'TOO-LONG-CODE', 'quantity': 1}, checkConstraints: true);
+  } on ArgumentError catch (error) {
+    print(error.message); // Item.code: the size 13 is not allowed by the constraint (SIZE (1..8)).
+  }
+}
+```
+
+`schema.decode` gives an `Asn1Element`: `field(name)` and `get('a.b')` give its components,
+`items` the values of a SEQUENCE OF or SET OF, `choice` and `chosen` the alternative of a CHOICE.
+The value is read with `boolean`, `integer`, `number`, `text`, `bytes`, `bits`, `namedBits`,
+`namedValue`, `objectIdentifier`, `real`, `time`; `toString()` writes it in ASN.1 value notation.
+A component left out that has a DEFAULT is there with its value, and `isDefault` says so.
+
+`schema.encode` takes: `bool`; `int`, `BigInt` or the name of a named number; `String`;
+`Uint8List`; `BitString` or the names of the bits; `DateTime` or `Asn1Time`; a `Map` of names and
+values for SEQUENCE and SET; a list for SEQUENCE OF and SET OF; `Asn1Choice`, or a map with one
+entry, for CHOICE; `double` for REAL; a `Node` or encoded bytes for ANY and open types; and
+decoded elements, at any level. A value that is not of the type is an `ArgumentError`.
+
+Open types are decoded and encoded with the type their object set gives for the value of the
+identifying component (`definedValue`), and so are the contents of
+`OCTET STRING (CONTAINING Type)`. For `ANY DEFINED BY`, `decode` takes the types in `definedBy`.
+
+`schema.modules`, `getType`, `getValue`, `getClass`, `getObject` and `getObjectSet` give what the
+modules define; `schema.diagnostics` what was skipped as not supported.
 
 ## Tests
 

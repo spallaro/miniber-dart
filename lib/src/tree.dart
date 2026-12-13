@@ -20,6 +20,7 @@ import 'types.dart';
 
 part 'contents.dart';
 part 'encoder.dart';
+part 'internal.dart';
 part 'node.dart';
 part 'nodes.dart';
 part 'reader.dart';
