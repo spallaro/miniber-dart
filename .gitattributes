@@ -1,0 +1,4 @@
+* text=auto eol=lf
+test/data/*.txt text eol=lf
+*.cer binary
+*.der binary

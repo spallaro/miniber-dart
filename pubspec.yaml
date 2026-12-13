@@ -1,0 +1,9 @@
+name: miniber
+description: >-
+  ASN.1 parser and encoder: BER, DER and CER (X.690) as a tree of nodes to walk, read, build
+  and write.
+repository: https://github.com/spallaro/miniber-dart
+publish_to: none
+
+environment:
+  sdk: ^3.5.0

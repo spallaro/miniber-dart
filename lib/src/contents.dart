@@ -1,0 +1,410 @@
+// © 2026 Sebastiano Pallaro
+// Released under the terms of MIT license.
+// Please see LICENSE for more details.
+
+part of 'tree.dart';
+
+// ---------------------------------------------------------------
+// Contents.
+// ---------------------------------------------------------------
+
+final BigInt _int32Min = BigInt.from(-2147483648);
+final BigInt _int32Max = BigInt.from(2147483647);
+final BigInt _safeMax = BigInt.parse('9007199254740991');
+final BigInt _safeMin = -_safeMax;
+final BigInt _byteMask = BigInt.from(0xff);
+final BigInt _ticksPerSecond = BigInt.from(10000000);
+final BigInt _ticksPerMinute = BigInt.from(600000000);
+final BigInt _ticksPerHour = BigInt.parse('36000000000');
+
+BigInt _twosComplement(Uint8List c, int start) {
+  var value = BigInt.zero;
+  for (var i = start; i < c.length; i++) {
+    value = (value << 8) | BigInt.from(c[i]);
+  }
+  return (c[start] & 0x80) != 0 ? value - (BigInt.one << (8 * (c.length - start))) : value;
+}
+
+// Two's complement, in the fewest octets.
+Uint8List _integerContents(BigInt value) {
+  final octets = value.bitLength ~/ 8 + 1;
+  var rest = value.toUnsigned(8 * octets);
+  final ret = Uint8List(octets);
+  for (var i = octets - 1; i >= 0; i--) {
+    ret[i] = (rest & _byteMask).toInt();
+    rest >>= 8;
+  }
+  return ret;
+}
+
+BitString _bitStringSegment(Uint8List c, Node node) {
+  if (c.isEmpty) {
+    throw node._error('BIT STRING must have at least the unused bits octet');
+  }
+  final unusedBits = c[0];
+  if (unusedBits > 7 || (c.length == 1 && unusedBits != 0)) {
+    throw node._error('invalid BIT STRING unused bits: $unusedBits');
+  }
+  return BitString(c.sublist(1), unusedBits);
+}
+
+final RegExp _digits = RegExp(r'^[0-9]+$');
+
+Uint8List _oidContents(String value, bool relative) {
+  final typeName = relative ? 'RELATIVE-OID' : 'OBJECT IDENTIFIER';
+  ArgumentError invalid() => ArgumentError.value(value, 'value', 'Invalid $typeName.');
+  final arcs = <BigInt>[];
+  for (final part in value.split('.')) {
+    if (!_digits.hasMatch(part) || (part.length > 1 && part[0] == '0')) {
+      throw invalid();
+    }
+    arcs.add(BigInt.parse(part));
+  }
+  List<BigInt> subidentifiers;
+  if (relative) {
+    subidentifiers = arcs;
+  } else {
+    // X.660: first arc 0, 1 or 2; under 0 and 1, the second arc is at most 39.
+    final two = BigInt.two;
+    if (arcs.length < 2 || arcs[0] > two || (arcs[0] < two && arcs[1] > BigInt.from(39))) {
+      throw invalid();
+    }
+    subidentifiers = [arcs[0] * BigInt.from(40) + arcs[1], ...arcs.skip(2)];
+  }
+  final ret = ByteWriter();
+  final mask = BigInt.from(0x7f);
+  for (final sub in subidentifiers) {
+    final groups = <int>[];
+    var v = sub;
+    do {
+      groups.add((v & mask).toInt());
+      v >>= 7;
+    } while (v > BigInt.zero);
+    if (groups.length > Node.maxOidSubidentifierOctets) {
+      throw ArgumentError.value(value, 'value',
+          '$typeName arc too large (maximum ${Node.maxOidSubidentifierOctets} octets).');
+    }
+    for (var i = groups.length - 1; i >= 0; i--) {
+      ret.push(groups[i] | (i > 0 ? 0x80 : 0));
+    }
+  }
+  return ret.toBytes();
+}
+
+Uint8List _stringContents(UniversalTypes stringType, String value) {
+  switch (stringType) {
+    case UniversalTypes.utf8String:
+      // The encoder would write U+FFFD in its place, changing the text silently.
+      if (_hasUnpairedSurrogate(value)) {
+        throw ArgumentError.value(value, 'value', "UTF8String can't hold an unpaired surrogate.");
+      }
+      return const Utf8Encoder().convert(value);
+    case UniversalTypes.bmpString:
+      // BMPString is UCS-2: no characters outside the Basic Multilingual Plane.
+      final ret = Uint8List(value.length * 2);
+      for (var i = 0; i < value.length; i++) {
+        final unit = value.codeUnitAt(i);
+        if (unit >= 0xd800 && unit <= 0xdfff) {
+          throw ArgumentError.value(value, 'value',
+              "BMPString can't hold characters outside the Basic Multilingual Plane.");
+        }
+        ret[i * 2] = unit >> 8;
+        ret[i * 2 + 1] = unit & 0xff;
+      }
+      return ret;
+    case UniversalTypes.universalString:
+      if (_hasUnpairedSurrogate(value)) {
+        throw ArgumentError.value(
+            value, 'value', "UniversalString can't hold an unpaired surrogate.");
+      }
+      final ret = ByteWriter(value.length * 4);
+      for (final point in value.runes) {
+        ret.push(0);
+        ret.push(point >> 16);
+        ret.push((point >> 8) & 0xff);
+        ret.push(point & 0xff);
+      }
+      return ret.toBytes();
+    case UniversalTypes.numericString:
+      return _oneOctet(stringType, value, (ch) => (ch >= 0x30 && ch <= 0x39) || ch == 0x20);
+    case UniversalTypes.printableString:
+      return _oneOctet(stringType, value, _isPrintable);
+    case UniversalTypes.ia5String:
+      return _oneOctet(stringType, value, (ch) => ch <= 0x7f);
+    case UniversalTypes.visibleString:
+    case UniversalTypes.utcTime:
+    case UniversalTypes.generalizedTime:
+      return _oneOctet(stringType, value, (ch) => ch >= 0x20 && ch <= 0x7e);
+    case UniversalTypes.t61String:
+    case UniversalTypes.videotexString:
+    case UniversalTypes.graphicString:
+    case UniversalTypes.generalString:
+    case UniversalTypes.objectDescriptor:
+      return _oneOctet(stringType, value, (ch) => ch <= 0xff);
+    default:
+      throw ArgumentError.value(
+          stringType, 'stringType', '${stringType.label} is not a character string type.');
+  }
+}
+
+bool _hasUnpairedSurrogate(String value) {
+  for (var i = 0; i < value.length; i++) {
+    final unit = value.codeUnitAt(i);
+    if (unit >= 0xd800 && unit <= 0xdbff) {
+      if (i + 1 >= value.length) {
+        return true;
+      }
+      final next = value.codeUnitAt(i + 1);
+      if (next < 0xdc00 || next > 0xdfff) {
+        return true;
+      }
+      i++;
+    } else if (unit >= 0xdc00 && unit <= 0xdfff) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool _isPrintable(int ch) =>
+    (ch >= 0x41 && ch <= 0x5a) ||
+    (ch >= 0x61 && ch <= 0x7a) ||
+    (ch >= 0x30 && ch <= 0x39) ||
+    (ch < 0x80 && " '()+,-./:=?".contains(String.fromCharCode(ch)));
+
+Uint8List _oneOctet(UniversalTypes stringType, String value, bool Function(int ch) allowed) {
+  final ret = Uint8List(value.length);
+  for (var i = 0; i < value.length; i++) {
+    final ch = value.codeUnitAt(i);
+    if (!allowed(ch)) {
+      throw ArgumentError.value(
+          value,
+          'value',
+          "Character '${value[i]}' (U+${ch.toRadixString(16).toUpperCase().padLeft(4, '0')}) "
+              'is not allowed in ${stringType.label}.');
+    }
+    ret[i] = ch;
+  }
+  return ret;
+}
+
+// UTF-8, strict. A byte order mark is a character like the others: it is kept.
+String _utf8(Uint8List c) {
+  var start = 0;
+  final text = StringBuffer();
+  while (
+      c.length - start >= 3 && c[start] == 0xef && c[start + 1] == 0xbb && c[start + 2] == 0xbf) {
+    text.writeCharCode(0xfeff);
+    start += 3;
+  }
+  text.write(const Utf8Decoder().convert(c, start));
+  return text.toString();
+}
+
+// The characters .NET takes for white space among the first 256.
+bool _isWhiteSpace(int ch) => (ch >= 0x09 && ch <= 0x0d) || ch == 0x20 || ch == 0x85 || ch == 0xa0;
+
+String _trimWhiteSpace(String text) {
+  var start = 0;
+  var end = text.length;
+  while (start < end && _isWhiteSpace(text.codeUnitAt(start))) {
+    start++;
+  }
+  while (end > start && _isWhiteSpace(text.codeUnitAt(end - 1))) {
+    end--;
+  }
+  return text.substring(start, end);
+}
+
+// A decimal number: a sign, digits with a point somewhere, an exponent. Null if the text is
+// not one.
+double? _parseDecimal(String text) {
+  final decimal = _decimalOf(text);
+  if (decimal != null) {
+    return double.parse(decimal);
+  }
+  // The names .NET takes for the values that are not numbers.
+  switch (text.toLowerCase()) {
+    case 'infinity':
+    case '+infinity':
+      return double.infinity;
+    case '-infinity':
+      return double.negativeInfinity;
+    case 'nan':
+    case '+nan':
+    case '-nan':
+      return double.nan;
+    default:
+      return null;
+  }
+}
+
+// The text as a sign, digits, a point, digits and an exponent, when it is a sign, digits with a
+// point somewhere among them, and an exponent; the digits are the only part that must be there.
+String? _decimalOf(String text) {
+  bool isDigit(int index) {
+    if (index >= text.length) {
+      return false;
+    }
+    final ch = text.codeUnitAt(index);
+    return ch >= 0x30 && ch <= 0x39;
+  }
+
+  bool isSign(int index) => index < text.length && (text[index] == '+' || text[index] == '-');
+
+  var pos = 0;
+  var sign = '';
+  if (isSign(pos)) {
+    sign = text[pos] == '-' ? '-' : '';
+    pos++;
+  }
+  final wholeStart = pos;
+  while (isDigit(pos)) {
+    pos++;
+  }
+  final whole = text.substring(wholeStart, pos);
+  var fraction = '';
+  if (pos < text.length && text[pos] == '.') {
+    pos++;
+    final fractionStart = pos;
+    while (isDigit(pos)) {
+      pos++;
+    }
+    fraction = text.substring(fractionStart, pos);
+  }
+  if (whole.isEmpty && fraction.isEmpty) {
+    return null;
+  }
+  var exponent = '';
+  if (pos < text.length && (text[pos] == 'e' || text[pos] == 'E')) {
+    pos++;
+    final exponentStart = pos;
+    if (isSign(pos)) {
+      pos++;
+    }
+    if (!isDigit(pos)) {
+      return null;
+    }
+    while (isDigit(pos)) {
+      pos++;
+    }
+    exponent = 'e${text.substring(exponentStart, pos)}';
+  }
+  if (pos != text.length) {
+    return null;
+  }
+  return '$sign${whole.isEmpty ? '0' : whole}.${fraction.isEmpty ? '0' : fraction}$exponent';
+}
+
+double _scaleByPowerOfTwo(double value, int power) {
+  // In steps, so that the intermediate value doesn't overflow early.
+  if (power > 4000) {
+    return double.infinity;
+  }
+  if (power < -4000) {
+    return 0.0;
+  }
+  var ret = value;
+  var rest = power;
+  final step = math.pow(2.0, 500).toDouble();
+  while (rest > 500) {
+    ret *= step;
+    rest -= 500;
+  }
+  while (rest < -500) {
+    ret /= step;
+    rest += 500;
+  }
+  return ret * math.pow(2.0, rest).toDouble();
+}
+
+String _monthToSecond(DateTime utc) =>
+    '${pad(utc.month, 2)}${pad(utc.day, 2)}${pad(utc.hour, 2)}${pad(utc.minute, 2)}${pad(utc.second, 2)}';
+
+final class _TimeParser {
+  _TimeParser(this._text, this._node);
+
+  final String _text;
+  final Node _node;
+  int _pos = 0;
+
+  bool get hasDigit {
+    if (_pos >= _text.length) {
+      return false;
+    }
+    final c = _text.codeUnitAt(_pos);
+    return c >= 0x30 && c <= 0x39;
+  }
+
+  int digits(int count) {
+    var value = 0;
+    for (var i = 0; i < count; i++) {
+      if (!hasDigit) {
+        throw _invalid();
+      }
+      value = value * 10 + (_text.codeUnitAt(_pos++) - 0x30);
+    }
+    return value;
+  }
+
+  BigInt fraction(BigInt unitTicks) {
+    if (_pos >= _text.length || (_text[_pos] != '.' && _text[_pos] != ',')) {
+      return BigInt.zero;
+    }
+    _pos++;
+    if (!hasDigit) {
+      throw _invalid();
+    }
+    final start = _pos;
+    while (hasDigit) {
+      _pos++;
+    }
+    // As precise as a .NET decimal: the digits after the 28th change nothing.
+    final digits = _text.substring(start, math.min(_pos, start + 28));
+    return unitTicks * BigInt.parse(digits) ~/ BigInt.from(10).pow(digits.length);
+  }
+
+  int? zone(bool required) {
+    if (_pos >= _text.length) {
+      if (required) {
+        throw _invalid();
+      }
+      return null;
+    }
+    final c = _text[_pos];
+    if (c == 'Z') {
+      _pos++;
+      return 0;
+    }
+    if (c != '+' && c != '-') {
+      throw _invalid();
+    }
+    _pos++;
+    final hours = digits(2);
+    final minutes = hasDigit ? digits(2) : 0;
+    if (hours > 14 || minutes > 59) {
+      throw _invalid();
+    }
+    final offset = hours * 60 + minutes;
+    return c == '-' ? -offset : offset;
+  }
+
+  void end() {
+    if (_pos != _text.length) {
+      throw _invalid();
+    }
+  }
+
+  Asn1Time build(int year, int month, int day, int hour, int minute, int second,
+      BigInt fractionTicks, int? offsetMinutes) {
+    // hour 24 is not accepted (X.680 allows it only for the end of a day in some profiles).
+    final time = buildTime(year, month, day, hour, minute, second, fractionTicks, offsetMinutes);
+    if (time == null) {
+      throw _invalid();
+    }
+    return time;
+  }
+
+  Asn1ParseException _invalid() =>
+      Asn1ParseException('Invalid time value ${forMessage(_text)} (offset ${_node.offset}).');
+}
