@@ -11,8 +11,8 @@ encodings and the same errors.
 Pure Dart, no dependencies: it runs wherever Dart does, Flutter and the web included. Dart 3.5
 or later.
 
-**In development.** The nodes, the ASN.1 modules, JSON and XML are here. Not here yet: generated
-code.
+**In development.** The nodes, the ASN.1 modules, JSON and XML, and the code generated from the
+modules are here.
 
 ## A quick look
 
@@ -216,6 +216,109 @@ an `Asn1ParseException`.
 The texts are not trusted: the readers are the library's own, numbers have any size, nesting is
 limited to 64 levels, and XML is read without DTD and without entities other than the five of
 XML.
+
+## Generated code
+
+The `generate` command writes Dart types from ASN.1 modules: a class for each SEQUENCE and SET,
+a sealed class for each CHOICE, an enum for each ENUMERATED. With this module in
+`asn1/Shop.asn`:
+
+```asn1
+Shop DEFINITIONS AUTOMATIC TAGS ::= BEGIN
+  Order ::= SEQUENCE {
+    number    INTEGER (1..99999),
+    customer  UTF8String,
+    urgent    BOOLEAN DEFAULT FALSE,
+    state     ENUMERATED { open(0), shipped(1) },
+    pay       CHOICE { cash NULL, card UTF8String },
+    lines     SEQUENCE OF Line,
+    note      UTF8String OPTIONAL
+  }
+  Line ::= SEQUENCE { item UTF8String, quantity INTEGER (1..1000) DEFAULT 1 }
+END
+```
+
+```
+dart run miniber:generate asn1 --out lib/src/asn1
+```
+
+writes `schema_asn1.dart`, the library, and `shop_asn1.dart`, a part of it for the module. The
+values are then Dart objects:
+
+```dart
+import 'package:miniber/miniber.dart';
+
+import 'src/asn1/schema_asn1.dart';
+
+void main() {
+  final order = Order(
+      number: 1042,
+      customer: 'Ada',
+      state: OrderState.shipped,
+      pay: OrderPayCard('1234'),
+      lines: [Line(item: 'pen', quantity: 2), Line(item: 'ink')]);
+
+  final data = order.encode();
+  print(data.length); // 41
+
+  final back = Order.decode(data, options: DecodeOptions.requireDer);
+  print(back.urgent); // false
+  print(back.lines[1].quantity); // 1
+  print(back.note); // null
+  switch (back.pay) {
+    case OrderPayCash():
+      print('cash');
+    case OrderPayCard(:final value):
+      print('card $value'); // card 1234
+  }
+
+  back.urgent = true;
+  print(back.toJsonText());
+  // {"number":1042,"customer":"Ada","urgent":true,"state":"shipped","pay":{"card":"1234"},"lines":[{"item":"pen","quantity":2},{"item":"ink"}]}
+  print(Order.fromXmlText(back.toXmlText()).customer); // Ada
+}
+```
+
+| ASN.1 | Dart |
+| --- | --- |
+| SEQUENCE, SET | a class, with a named parameter for each component: `required`, or nullable when it is OPTIONAL |
+| a component with a DEFAULT | the parameter has the default when it is a BOOLEAN, an INTEGER that is an `int` or an ENUMERATED; otherwise it is nullable, and `null` stands for the default |
+| CHOICE | a `sealed class`, with a class for each alternative: `OrderPayCash()`, `OrderPayCard(value)` |
+| ENUMERATED | an `enum`; one that later versions can add to (`...`) has the item `unknown` too |
+| SEQUENCE OF, SET OF | `List<T>` |
+| INTEGER | `BigInt`; `int` when a range says that its values are exact everywhere (within ±(2^53 − 1)), or always with `--int` |
+| BIT STRING | `BitString`, with a constant for each named bit |
+| OCTET STRING | `Uint8List` |
+| character strings, OBJECT IDENTIFIER, DATE, TIME-OF-DAY... | `String` |
+| REAL, BOOLEAN | `double`, `bool` |
+| UTCTime, GeneralizedTime | `DateTime` |
+| NULL | nothing when it must be there, a `bool` when it is OPTIONAL |
+| ANY, open types | `Node`; where the schema finds the type, one more field (`valueDecoded`) has the value decoded with it |
+
+Each class has `decode`, `encode`, `fromJsonText`, `toJsonText`, `fromXmlText` and `toXmlText`,
+and a `codec` (`Order.codec`) with the same and more: `decodeNode`, `toNode`, the limits of
+`decode`. A type that is not a class (`Ids ::= SEQUENCE OF OBJECT IDENTIFIER`) is a `typedef` with
+a codec beside it, `idsCodec`. Values of the modules are constants. The fields can be changed:
+decode, change, encode again. A SEQUENCE, SET or CHOICE that later versions can add to keeps what
+it doesn't know (`unknownExtensions`, the alternative `...Unknown`) and encodes it again; the
+`unknown` item of an ENUMERATED doesn't keep its number, and can't be encoded.
+
+The code has in itself what turns the objects into the values of the schema: no reflection, no
+build step other than the command, nothing but this package to depend on. So it runs on Flutter
+and on the web too. The command takes files and folders (a folder stands for its `.asn` files)
+and these options:
+
+| Option | |
+| --- | --- |
+| `--out <folder>` | where the files are written; required |
+| `--library <name>` | the name of the file of the library; `schema_asn1.dart` when not given |
+| `--import <uri>` | what the code imports the library from; `package:miniber/miniber.dart` when not given |
+| `--int` | every INTEGER is an `int` |
+| `--no-format` | the files are not formatted with `dart format` |
+
+`generateDart(texts)` gives the same files from a program, not formatted.
+
+The classes don't define `==` or `toString`. On the web a `DateTime` stops at the millisecond.
 
 ## Tests
 

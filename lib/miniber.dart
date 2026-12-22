@@ -25,6 +25,7 @@ export 'src/schema.dart'
         Asn1Choice,
         Asn1Class,
         Asn1ClassField,
+        Asn1Codec,
         Asn1Component,
         Asn1Diagnostic,
         Asn1Element,
@@ -44,7 +45,11 @@ export 'src/schema.dart'
         Asn1TypeKind,
         Asn1Value,
         Asn1ValueAssignment,
-        Asn1ValueKind;
+        Asn1ValueKind,
+        GenerateOptions,
+        GeneratedCode,
+        GeneratedFile,
+        generateDart;
 export 'src/tag.dart' show Tag;
 export 'src/time.dart' show Asn1Time;
 export 'src/tree.dart'

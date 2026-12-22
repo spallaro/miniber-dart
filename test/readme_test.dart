@@ -95,6 +95,62 @@ void main() {
     }
   });
 
+  test('the generated types of the README are written, and the program prints what it says', () {
+    final readme = File.fromUri(_root.resolve('README.md')).readAsStringSync();
+    final section = readme.indexOf('## Generated code');
+    final moduleStart = readme.indexOf('```asn1\n', section);
+    final start = readme.indexOf('```dart\n', section);
+    check(section >= 0 && moduleStart > section && start > moduleStart, 'No generated code.');
+    final module = readme.substring(moduleStart + 8, readme.indexOf('\n```', moduleStart));
+    final code = readme.substring(start + 8, readme.indexOf('\n```', start));
+    final folder = Directory.fromUri(_root.resolve('.dart_tool/readme_test/generated/'));
+    if (folder.existsSync()) {
+      folder.deleteSync(recursive: true);
+    }
+    Directory.fromUri(folder.uri.resolve('asn1/')).createSync(recursive: true);
+    File.fromUri(folder.uri.resolve('asn1/Shop.asn')).writeAsStringSync(module);
+    final root = Directory.fromUri(_root).path;
+    // The command of the README, from the folder of the package.
+    check(readme.contains('dart run miniber:generate asn1 --out lib/src/asn1'));
+    final written = Process.runSync(Platform.resolvedExecutable,
+        ['run', 'miniber:generate', '${folder.path}asn1', '--out', '${folder.path}src/asn1'],
+        workingDirectory: root);
+    expect(written.exitCode, 0, reason: '${written.stderr}');
+    expect(
+        (written.stdout as String)
+            .replaceAll('\r\n', '\n')
+            .trim()
+            .split('\n')
+            .map((path) => path.replaceAll(r'\', '/').split('/').last),
+        ['schema_asn1.dart', 'shop_asn1.dart']);
+    final file = File.fromUri(folder.uri.resolve('main.dart'))..writeAsStringSync(code);
+    final result =
+        Process.runSync(Platform.resolvedExecutable, [file.path], workingDirectory: root);
+    expect(result.exitCode, 0, reason: '${result.stderr}');
+    final lines = (result.stdout as String).replaceAll('\r\n', '\n').trim().split('\n');
+    expect(lines, [
+      '41',
+      'false',
+      '1',
+      'null',
+      'card 1234',
+      '{"number":1042,"customer":"Ada","urgent":true,"state":"shipped","pay":{"card":"1234"},'
+          '"lines":[{"item":"pen","quantity":2},{"item":"ink"}]}',
+      'Ada',
+    ]);
+    for (final line in lines) {
+      check(code.contains('// $line'), line);
+    }
+    // The options of the table are those the command says it has.
+    final help = Process.runSync(Platform.resolvedExecutable, ['run', 'miniber:generate', '--help'],
+        workingDirectory: root);
+    for (final option in RegExp(r'^\s+(--[a-z-]+)', multiLine: true)
+        .allMatches(help.stdout as String)
+        .map((m) => m.group(1)!)) {
+      check(readme.contains('| `$option'), option);
+    }
+  }, timeout: const Timeout(Duration(minutes: 3)));
+
   test('what the README lists is there', () {
     final readme = File.fromUri(_root.resolve('README.md')).readAsStringSync();
     // The options of the table are those of the library.

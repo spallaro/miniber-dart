@@ -4,7 +4,8 @@
 
 // Checks the library as it runs on the web: the cases of test/data/NodeVectors.txt and of
 // test/data/SchemaVectors.txt, with the modules and the data they use, are put in a program, the
-// program is compiled to JavaScript and run with Node.js.
+// program is compiled to JavaScript and run with Node.js. The types generated in test/generated
+// are used there too, and must give what they give here.
 //
 //   dart run tool/web_check.dart
 //
@@ -12,6 +13,8 @@
 
 import 'dart:convert';
 import 'dart:io';
+
+import '../test/support/generated_check.dart';
 
 void main() {
   final root = Platform.script.resolve('../');
@@ -39,6 +42,7 @@ void main() {
 import 'dart:convert';
 import 'dart:typed_data';
 
+import '../../test/support/generated_check.dart';
 import '../../test/support/schema_vectors.dart';
 import '../../test/support/vectors.dart';
 
@@ -46,6 +50,7 @@ const String vectors = ${literal(vectors)};
 const String schemaVectors = ${literal(schemaVectors)};
 const Map<String, String> moduleTexts = ${literal(modules)};
 const Map<String, String> binaries = ${literal(binaries)};
+const String generatedExpected = ${literal(generatedCheck())};
 
 final class Embedded implements VectorSources {
   @override
@@ -85,8 +90,12 @@ void main() {
       return;
     }
   }
+  if (generatedCheck() != generatedExpected) {
+    print('DIFFERENT, the generated types\\n  expected: \$generatedExpected\\n  actual:   \${generatedCheck()}');
+    return;
+  }
   print('same: \${decoding.count} decoded, \${building.count} built, \${lazy.count} lazy, '
-      '\${schema.cases} with a schema');
+      '\${schema.cases} with a schema, the generated types');
 }
 ''');
   final script = File.fromUri(folder.uri.resolve('main.js'));
