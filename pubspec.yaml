@@ -1,9 +1,16 @@
 name: miniber
 description: >-
-  ASN.1 parser and encoder: BER, DER and CER (X.690) as a tree of nodes to walk, read, build
-  and write.
+  ASN.1 parser and encoder: BER, DER and CER (X.690) as a tree of nodes, ASN.1 modules, JSON
+  and XML, and Dart classes generated from the modules.
+version: 4.5.0
 repository: https://github.com/spallaro/miniber-dart
-publish_to: none
+issue_tracker: https://github.com/spallaro/miniber-dart/issues
+topics:
+  - asn1
+  - der
+  - ber
+  - x509
+  - codegen
 
 environment:
   sdk: ^3.5.0

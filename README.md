@@ -11,8 +11,9 @@ encodings and the same errors.
 Pure Dart, no dependencies: it runs wherever Dart does, Flutter and the web included. Dart 3.5
 or later.
 
-**In development.** The nodes, the ASN.1 modules, JSON and XML, and the code generated from the
-modules are here.
+```
+dart pub add miniber
+```
 
 ## A quick look
 

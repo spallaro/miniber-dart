@@ -1,0 +1,6 @@
+# What .gitignore has, and what a program that uses the package has no use for.
+.dart_tool/
+pubspec.lock
+build/
+test/
+tool/
