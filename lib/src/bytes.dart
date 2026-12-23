@@ -67,6 +67,9 @@ final class ByteWriter {
 
   int get length => _count;
 
+  /// The byte written at the given position.
+  int at(int position) => _buffer[position];
+
   void _reserve(int more) {
     final needed = _count + more;
     if (needed <= _buffer.length) {

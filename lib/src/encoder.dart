@@ -57,7 +57,7 @@ void _write(Node node, EncodingRules rules, ByteWriter output, int depth) {
   if (indefinite) {
     _writeIdentifier(node, rules, true, output);
     output.push(0x80);
-    _writeConstructedContents(node, rules, output, depth);
+    _writeConstructedContents(node, rules, output, depth, indefinite: true);
     output.push(0x00);
     output.push(0x00);
   } else {
@@ -81,7 +81,18 @@ Uint8List _constructedContents(Node node, EncodingRules rules, int depth) {
   return output.toBytes();
 }
 
-void _writeConstructedContents(Node node, EncodingRules rules, ByteWriter output, int depth) {
+/// Inside an indefinite length, a node written as 00 00 would be read as the end of the contents
+/// (8.1.5): it is refused.
+void _refuseEndOfContents(ByteWriter output, int start) {
+  if (output.length - start >= 2 && output.at(start) == 0x00 && output.at(start + 1) == 0x00) {
+    throw Asn1ParseException(
+        "A [UNIVERSAL 0] node without contents can't be written inside an indefinite length: "
+        'its octets are the end-of-contents octets (8.1.5).');
+  }
+}
+
+void _writeConstructedContents(Node node, EncodingRules rules, ByteWriter output, int depth,
+    {bool indefinite = false}) {
   final children = node.nodes;
   if (children == null) {
     output.pushBytes(node._view);
@@ -91,7 +102,9 @@ void _writeConstructedContents(Node node, EncodingRules rules, ByteWriter output
       rules != EncodingRules.ber && node._effectiveUniversalType == UniversalTypes.set.number;
   if (!sort) {
     for (final child in children._items) {
+      final childStart = output.length;
       _write(child, rules, output, depth + 1);
+      if (indefinite) _refuseEndOfContents(output, childStart);
     }
     return;
   }
@@ -101,6 +114,7 @@ void _writeConstructedContents(Node node, EncodingRules rules, ByteWriter output
   for (final child in children._items) {
     final childStart = output.length;
     _write(child, rules, output, depth + 1);
+    if (indefinite) _refuseEndOfContents(output, childStart);
     encodings.add(output.copyFrom(childStart));
   }
   output.truncate(start);

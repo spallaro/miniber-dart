@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- `encode` with CER, or with BER for a node that keeps its indefinite length, throws
+  `Asn1ParseException` for an inner node `[UNIVERSAL 0]` without contents. Its octets, `00 00`,
+  are those that end an indefinite length: the data written before was read back without that
+  node.
+
 ## 4.5.0
 
 The first release.
