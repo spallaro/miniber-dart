@@ -22,3 +22,21 @@ void checkContents(Node node, EncodingRules rules, Uint8List data, int baseOffse
 
 /// The rules the options ask for, if any.
 EncodingRules? rulesFromOptions(DecodeOptions options) => _rulesFromOptions(options);
+
+/// The nodes in the contents of a node already read, within the limits of the whole: [depth] is
+/// the nesting level of the nodes read, and [counter] holds the number of nodes read so far, and
+/// then with those read here.
+Nodes readContents(Uint8List data, int baseOffset, DecodeOptions options, int maxDepth,
+        int maxNodes, int depth, List<int> counter) =>
+    _readNodes(data, 0, data.length, baseOffset, options, maxDepth, maxNodes, depth, counter);
+
+/// True if an error says that the data is beyond the nesting depth or the number of nodes of
+/// the call.
+bool isLimitExceeded(Object error) => error is _LimitExceeded;
+
+/// The error of data beyond a limit of the call, with other words: it stays one.
+Asn1ParseException limitExceeded(String message, Object cause) =>
+    _LimitExceeded(message, cause: cause);
+
+/// The largest number of digits of an arc of an OBJECT IDENTIFIER (those of 2^448 - 1).
+const int maxOidArcDigits = _maxOidArcDigits;

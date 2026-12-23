@@ -71,7 +71,9 @@ void main() {
   final decoding = compareDecoding(lines);
   final building = compareBuilding(lines);
   final lazy = compareLazy(lines);
-  for (final outcome in [decoding, building, lazy]) {
+  final headers = compareHeaders(lines);
+  final contents = compareContents(lines);
+  for (final outcome in [decoding, building, lazy, headers, contents]) {
     if (outcome.difference != null) {
       print('DIFFERENT\\n\${outcome.difference}');
       return;

@@ -213,6 +213,70 @@ void main() {
         'xy');
   });
 
+  test('an XML declaration is read only at the start, "]]>" is not read in the text', () {
+    const bad = {
+      ' <?xml version="1.0"?><S>a</S>': 'an XML declaration is allowed only at the start',
+      '\n<?xml version="1.0"?><S>a</S>': 'an XML declaration is allowed only at the start',
+      '<!-- c --><?xml version="1.0"?><S>a</S>': 'an XML declaration is allowed only at the start',
+      '<?xml version="1.0"?><?xml version="1.0"?><S>a</S>':
+          'an XML declaration is allowed only at the start',
+      '<S><?xml version="1.0"?>a</S>':
+          'an XML declaration is allowed only at the start of the text (line 1, position 4)',
+      '<S>a<?xml version="1.0"?></S>': 'an XML declaration is allowed only at the start',
+      '<S>a</S><?xml version="1.0"?>': 'an XML declaration is allowed only at the start',
+      '<S>a</S>\n<?xml?>': 'an XML declaration is allowed only at the start',
+      '<?xml?><S>a</S>': 'a processing instruction can\'t have the name "xml"',
+      '<?XML version="1.0"?><S>a</S>': 'a processing instruction can\'t have the name "XML"',
+      '<S><?Xml x?>a</S>': 'a processing instruction can\'t have the name "Xml"',
+      '<S><? pi?>a</S>': 'a name expected',
+      '<S><?pi<?>a</S>': 'white space or "?>" expected',
+      '<S>a]]>b</S>': '"]]>" is not allowed in the text (line 1, position 5)',
+      '<S>]]></S>': '"]]>" is not allowed in the text',
+      '<S><![CDATA[a]]>]]></S>': '"]]>" is not allowed in the text',
+      '<S>a\n]]]>b</S>': '"]]>" is not allowed in the text (line 2, position 2)',
+    };
+    bad.forEach((xml, message) {
+      expect(() => schema.fromXml(xml, 'S'), throwsParseStarting('Invalid XML: $message'),
+          reason: xml);
+    });
+    const good = {
+      '<?xml version="1.0"?><S>a</S>': 'a',
+      '<?xml version="1.0" encoding="utf-8"?>\n<S>a</S>': 'a',
+      '<?xml-stylesheet href="a"?><S><?xmlx?>a<?pi ?xml ?></S><?x-xml?>': 'a',
+      // The end of a CDATA section, written so that it is text.
+      '<S>a]]&gt;b</S>': 'a]]>b',
+      '<S>a]]&#62;b</S>': 'a]]>b',
+      '<S><![CDATA[a]]>]]&gt;</S>': 'a]]>',
+      '<S>]]<!-- c -->></S>': ']]>',
+      '<S><![CDATA[]]]]><![CDATA[>]]></S>': ']]>',
+      '<S>a]]b]>c>]</S>': 'a]]b]>c>]',
+      '<S a="]]>"><!-- ]]> --><?pi ]]> ?>a</S>': 'a',
+    };
+    good.forEach((xml, text) {
+      expect(schema.fromXml(xml, 'S').text, text, reason: xml);
+    });
+    // What is written is read back.
+    expect(schema.toXml('S', 'a]]>b'), '<S>a]]&gt;b</S>');
+  });
+
+  test('a character XML can\'t have: of the data in a decoded element, of the caller in a value',
+      () {
+    final data = Uint8List.fromList([0x0c, 0x01, 0x01]);
+    final element = schema.decode(data, 'S');
+    const message = "Character U+0001 can't be written in XML.";
+    expect(() => schema.elementToXml(element), throwsParseWith(message));
+    expect(() => schema.toXml('S', element), throwsParseWith(message));
+    expect(() => schema.toXml(element, null), throwsParseWith(message));
+    final inside =
+        schema.decode(schema.encode('Order', {...order, 'customer': 'A\u0001'}), 'Order');
+    expect(() => schema.elementToXml(inside, indented: true), throwsParseWith(message));
+    expect(() => schema.toXml('S', '\u0001'),
+        throwsA(isA<ArgumentError>().having((e) => e.message, 'message', message)));
+    expect(() => schema.toXml('Order', {...order, 'customer': 'A\u0001'}), throwsArgumentError);
+    // JSON has every character.
+    expect(schema.elementToJson(element), r'"\u0001"');
+  });
+
   test('the JSON reader refuses what it should', () {
     const bad = [
       '',
@@ -247,12 +311,18 @@ void main() {
     const depth = 200000;
     expect(() => schema.fromJson('[' * depth, 'Deep'),
         throwsParseWith('more than 64 levels of nesting'));
-    // Elements of a later version are skipped, however deep they go.
-    final unknown = '${'<x>' * depth}${'</x>' * depth}';
-    expect(schema.fromXml('<Deep>$unknown</Deep>', 'Deep').fields, isEmpty);
+    // Elements of a later version are skipped, as deep as an XML text can go: 64 levels.
+    String unknown(int levels) => '${'<x>' * levels}${'</x>' * levels}';
+    expect(schema.fromXml('<Deep>${unknown(64)}</Deep>', 'Deep').fields, isEmpty);
+    expect(() => schema.fromXml('<Deep>${unknown(65)}</Deep>', 'Deep'),
+        throwsParseWith('Invalid XML: more than 64 levels of nesting'));
+    expect(() => schema.fromXml('<Deep>${unknown(depth)}</Deep>', 'Deep'),
+        throwsParseWith('Invalid XML: more than 64 levels of nesting'));
     expect(() => schema.fromXml('<Deep>${'<next>' * 100}${'</next>' * 100}</Deep>', 'Deep'),
         throwsParseWith('more than 64 levels of nesting'));
-    expect(() => schema.fromXml('<S>$unknown</S>', 'S'),
+    expect(() => schema.fromXml('<S>${unknown(64)}</S>', 'S'),
         throwsParseWith('text expected, found elements'));
+    expect(() => schema.fromXml('<S>${unknown(depth)}</S>', 'S'),
+        throwsParseWith('more than 64 levels of nesting'));
   });
 }

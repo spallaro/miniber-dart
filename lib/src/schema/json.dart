@@ -43,6 +43,51 @@ final class _JsonValue {
 /// Levels of nesting read in JSON and in XML.
 const _maxTextDepth = 64;
 
+/// The values a JSON text can hold, the arrays and objects and what is in them, and the elements
+/// an XML text can hold: each one takes many times the memory of its text.
+const _maxTextValues = 1000000;
+
+/// The characters of an INTEGER read from JSON and XML, and written: reading and writing a
+/// number in decimal take a time that grows with the square of its length.
+const _maxIntegerText = 4096;
+
+/// A character that XML can't hold.
+final class _NotWritable implements Exception {
+  _NotWritable(this.message);
+
+  final String message;
+}
+
+/// Writes a text. A value that can't be written is an error of the data when it came from a
+/// decoded element, and of the caller when the values were given.
+String _writeText(bool decoded, String Function() write) {
+  try {
+    return write();
+  } on _NotWritable catch (ex) {
+    final error = ArgumentError(ex.message);
+    throw decoded ? Asn1ParseException(ex.message, cause: error) : error;
+  }
+}
+
+const _maxIntegerTextOctets = 1702;
+
+/// The digits of an INTEGER or of an ENUMERATED, with its sign: no more characters than are
+/// read back.
+String _integerText(Asn1Element e) {
+  final value = e.integer;
+  // Writing the digits of a number takes a time that grows with the square of its length. No
+  // number of more than 1702 octets is that short (256^1701 > 10^4096): it is not converted.
+  if (value.bitLength ~/ 8 + 1 <= _maxIntegerTextOctets) {
+    final text = value.toString();
+    if (text.length <= _maxIntegerText) {
+      return text;
+    }
+  }
+  // Whoever gave the number, as when it is read.
+  throw Asn1ParseException('${e.name}: the integer is too long to be written as text '
+      '(more than $_maxIntegerText characters).');
+}
+
 /// The text between the quotes [forMessage] puts around it.
 String _unquoted(String text) {
   var result = forMessage(text);
@@ -99,6 +144,7 @@ final class _JsonReader {
 
   final String _json;
   int _pos = 0;
+  int _count = 0;
 
   _JsonValue parse() {
     final value = _read(1);
@@ -126,6 +172,9 @@ final class _JsonReader {
       throw _jsonError('more than $_maxTextDepth levels of nesting', _pos);
     }
     _skipWhiteSpace();
+    if (++_count > _maxTextValues) {
+      throw _jsonError('more than $_maxTextValues values', _pos);
+    }
     if (_pos >= _json.length) {
       throw _jsonError('the text ends before a value', _pos);
     }
@@ -494,7 +543,7 @@ void _writeJson(_JsonWriter w, Asn1Element e, Asn1Type position) {
       w.raw(e.boolean ? 'true' : 'false');
       return;
     case Asn1TypeKind.integer:
-      w.raw(e.integer.toString());
+      w.raw(_integerText(e));
       return;
     case Asn1TypeKind.enumerated:
       // The name of the item; an item of a later version has none: its number.
@@ -502,7 +551,7 @@ void _writeJson(_JsonWriter w, Asn1Element e, Asn1Type position) {
       if (named != null) {
         w.string(named);
       } else {
-        w.raw(e.integer.toString());
+        w.raw(_integerText(e));
       }
       return;
     case Asn1TypeKind.asn1Null:
@@ -598,13 +647,13 @@ Uint8List _jsonBytes(String hex, String path, _JsonValue at) {
 }
 
 BigInt _jsonInteger(_JsonValue json, String path) {
-  // An integer: no fraction, no exponent. At most 4096 digits: parsing is not linear.
+  // An integer: no fraction, no exponent. At most 4096 characters: parsing is not linear.
   final text = json.text;
   if (json.kind != _JsonKind.number ||
       text.contains('.') ||
       text.contains('e') ||
       text.contains('E') ||
-      text.length > 4096) {
+      text.length > _maxIntegerText) {
     throw _jsonExpected(path, 'an integer', json);
   }
   return BigInt.parse(text);
@@ -860,7 +909,23 @@ Asn1Element _elementOf(Asn1Schema schema, Object first, Object? value) {
     return first;
   }
   final type = _typeOf(schema, first);
-  return _decodeNode(schema, _buildNode(schema, type, value), type, DecodeOptions.none, null);
+  final node = value is Asn1Element
+      ? _buildDecoded(() => _buildNode(schema, type, value))
+      : _buildNode(schema, type, value);
+  return _decodeNode(schema, node, type, DecodeOptions.none, null);
+}
+
+/// True if what is written as text is a decoded element: its values came from data.
+bool _isDecoded(Object first, Object? value) => first is Asn1Element || value is Asn1Element;
+
+/// The node of a decoded element. Its values came from data, and nothing checked the contents of
+/// some when they were decoded: one that can't be encoded is an error of the data.
+Node _buildDecoded(Node Function() build) {
+  try {
+    return build();
+  } on ArgumentError catch (ex) {
+    throw Asn1ParseException(_messageOf(ex), cause: ex);
+  }
 }
 
 /// The value read from a text, as the element of its type.
@@ -883,11 +948,11 @@ Asn1Element _elementFromText(
       null);
 }
 
-String _toJson(Asn1Element element, bool indented) {
-  final writer = _JsonWriter(indented);
-  _writeJson(writer, element, element.type);
-  return writer.toString();
-}
+String _toJson(Asn1Element element, bool indented, bool decoded) => _writeText(decoded, () {
+      final writer = _JsonWriter(indented);
+      _writeJson(writer, element, element.type);
+      return writer.toString();
+    });
 
 Asn1Element _fromJson(Asn1Schema schema, String json, Object type, DecodeOptions options) {
   final resolved = _typeOf(schema, type);

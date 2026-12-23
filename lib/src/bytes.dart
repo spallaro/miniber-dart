@@ -46,6 +46,17 @@ String forMessage(String text) {
   return ret.toString();
 }
 
+/// A text that came from outside, as an error message holds it: its first 64 characters, then
+/// "..." if there are more (63, when the 64th is the first half of a pair). A message is never
+/// as long as the data that caused it.
+String shortened(String text, [int max = 64]) {
+  if (text.length <= max) {
+    return text;
+  }
+  final last = text.codeUnitAt(max - 1);
+  return '${text.substring(0, last >= 0xd800 && last <= 0xdbff ? max - 1 : max)}...';
+}
+
 bool sameBytes(List<int> a, List<int> b) {
   if (a.length != b.length) {
     return false;

@@ -391,6 +391,9 @@ final class Asn1Module {
   // Until the modules are resolved: objects and object sets are read then, when their classes
   // are known, from the tokens of the module.
   final List<_PendingSet> _pendingSets = [];
+
+  // Their names: asked for every assignment of the module.
+  final Set<String> _pendingSetNames = {};
   final Map<String, _ParameterizedType> _parameterized = {};
   final Map<String, _ParameterizedType> _parameterizedObjects = {};
   final Map<String, _ParameterizedType> _parameterizedValues = {};

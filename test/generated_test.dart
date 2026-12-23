@@ -5,6 +5,7 @@
 // The Dart types written from the modules of test/generated/modules: the files of that folder
 // are what the command writes, and they work as the schema does.
 
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
@@ -403,11 +404,12 @@ void main() {
         }
         try {
           want = schema.encodeElement(element);
-        } on ArgumentError {
+        } on Asn1ParseException catch (error) {
           // What was decoded without checks and can't be encoded: a character a string
-          // doesn't allow.
-        } on Asn1ParseException {
-          continue;
+          // doesn't allow. Anything else is contents that are not valid.
+          if (!error.message.contains('is not allowed in')) {
+            continue;
+          }
         }
         if (want == null) {
           expectThrows<ArgumentError>(() => codec.encode(value));
@@ -433,6 +435,143 @@ void main() {
     }
     check(decoded > seeds.length * 2 && rounded * 100 < decoded, '$decoded $rounded');
   }, timeout: const Timeout(Duration(minutes: 30)));
+
+  test('the text of a module is in the generated code as it is', () {
+    const base = 'M DEFINITIONS ::= BEGIN T ::= INTEGER END';
+    final texts = [
+      '$base\n',
+      '\n\n  $base\n\n',
+      // What ends a string of Dart, or starts something in one.
+      "$base -- '",
+      '$base -- "',
+      "$base -- '''",
+      "$base -- ''",
+      "$base -- ''''",
+      '$base -- \\',
+      '$base -- \$',
+      '$base -- """',
+      "-- ''' and \${x} and \$y and \\n and \\\\ and '''' and r''' and \"\"\"\n$base -- \${",
+      // A line break that is not one for ASN.1: the comment goes on to the line feed.
+      'M DEFINITIONS ::= BEGIN -- c\rT ::= BOOLEAN\nT ::= INTEGER END',
+      '$base -- c\r',
+      "M DEFINITIONS ::= BEGIN -- '''\r\r\nT ::= INTEGER END -- \r\n-- '",
+      // Characters a file can't have, or could lose.
+      '$base -- \x00\x01\x1f\x7f\t\ud800 \udc00 \u{1f600} \u2028 \ufeff \u00e9',
+      // The line breaks of Windows are one line feed, as in the files of the generated code.
+      'M DEFINITIONS ::= BEGIN\r\nT ::= INTEGER\r\nEND\r\n',
+    ];
+    final out = Directory.fromUri(_root.resolve('.dart_tool/generated_test_texts/'));
+    if (out.existsSync()) {
+      out.deleteSync(recursive: true);
+    }
+    final program = StringBuffer("import 'dart:convert';\nimport 'dart:io';\n\n"
+        "import 'package:miniber/miniber.dart';\n\n");
+    final expected = <String>[];
+    for (var i = 0; i < texts.length; i++) {
+      final code = generateDart([texts[i]]);
+      expect(code.warnings, isEmpty);
+      final folder = Directory('${out.path}t$i')..createSync(recursive: true);
+      for (final file in code.files) {
+        // The library, with a way to the texts it holds.
+        final more =
+            file == code.files.first ? '\nList<String> get modulesOfTest => _asn1Modules;\n' : '';
+        File('${folder.path}/${file.name}').writeAsStringSync('${file.text}$more');
+      }
+      program.write("import 't$i/schema_asn1.dart' as t$i;\n");
+      final types = Asn1Schema.parse([texts[i]]).modules.single.types;
+      expected.add('true ${[for (final type in types.entries) '${type.key} ${type.value}']}');
+    }
+    program
+      ..write('\nvoid main(List<String> arguments) {\n'
+          '  final texts = [\n'
+          '    for (final units in jsonDecode(File(arguments[0]).readAsStringSync()) as List)\n'
+          '      String.fromCharCodes((units as List).cast<int>())\n'
+          '  ];\n'
+          '  final found = <(List<String>, Asn1Schema)>[\n')
+      ..writeAll([for (var i = 0; i < texts.length; i++) '    (t$i.modulesOfTest, t$i.schema),\n'])
+      ..write('  ];\n'
+          '  for (var i = 0; i < found.length; i++) {\n'
+          '    final (modules, schema) = found[i];\n'
+          '    final types = schema.modules.single.types;\n'
+          '    final same = modules.length == 1 && modules[0] == texts[i];\n'
+          r"    print('$same ${[for (final type in types.entries) '${type.key} ${type.value}']}');"
+          '\n  }\n}\n');
+    File('${out.path}main.dart').writeAsStringSync(program.toString());
+    // The texts as their code units: half of a pair alone is not written in a file.
+    File('${out.path}texts.json').writeAsStringSync(
+        jsonEncode([for (final text in texts) text.replaceAll('\r\n', '\n').codeUnits]));
+    final root = Directory.fromUri(_root).path;
+    final analysis =
+        Process.runSync(Platform.resolvedExecutable, ['analyze', out.path], workingDirectory: root);
+    expect(analysis.exitCode, 0, reason: '${analysis.stdout}');
+    final run = Process.runSync(
+        Platform.resolvedExecutable, ['${out.path}main.dart', '${out.path}texts.json'],
+        workingDirectory: root);
+    expect(run.exitCode, 0, reason: '${run.stderr}');
+    expect(_lf(run.stdout as String).trim().split('\n'), expected);
+    // The type after the lone carriage return is in the comment.
+    expect(expected[11], 'true [T INTEGER]');
+  }, timeout: const Timeout(Duration(minutes: 10)));
+
+  test('names of Dart and of the library, an alternative without a name', () {
+    // Every name the library gives, and those of Dart the generated code uses.
+    const taken = [
+      'Asn1Choice', 'Asn1Class', 'Asn1ClassField', 'Asn1Codec', 'Asn1Component', //
+      'Asn1Diagnostic', 'Asn1Element', 'Asn1FieldKind', 'Asn1FieldSetting', 'Asn1Fields',
+      'Asn1Module', 'Asn1NamedNumber', 'Asn1Object', 'Asn1ObjectSet', 'Asn1ParseException',
+      'Asn1Schema', 'Asn1SchemaException', 'Asn1SyntaxItem', 'Asn1TagDefault', 'Asn1TagMode',
+      'Asn1Time', 'Asn1Type', 'Asn1TypeKind', 'Asn1Value', 'Asn1ValueAssignment', 'Asn1ValueKind',
+      'BitString', 'Classes', 'ContentTypes', 'DecodeOptions', 'EncodingRules', 'GenerateOptions',
+      'GeneratedCode', 'GeneratedFile', 'Node', 'Nodes', 'Tag', 'UnexpectedEndOfStreamException',
+      'UniversalTypes', 'Uint8List', 'ArgumentError', 'BigInt', 'DateTime', 'List', 'Null',
+      'Object', 'StateError', 'String',
+    ];
+    const shapes = [
+      'SEQUENCE { int INTEGER, bool BOOLEAN OPTIONAL, ... }',
+      'CHOICE { int INTEGER, bool BOOLEAN, double REAL, num NULL, ... }',
+      'ENUMERATED { int(0), bool(1), double(2), num(3) }',
+      'BIT STRING { int(0), bool(1) }',
+      'INTEGER',
+      'SEQUENCE OF Names',
+    ];
+    final names = StringBuffer('Taken DEFINITIONS AUTOMATIC TAGS ::= BEGIN\n'
+        'Names ::= SEQUENCE { int INTEGER, bool BOOLEAN, double REAL OPTIONAL,\n'
+        '  num INTEGER (0..10) DEFAULT 3, class NULL OPTIONAL, schema INTEGER OPTIONAL,\n'
+        '  codec INTEGER OPTIONAL, value Asn1ClassField OPTIONAL, dynamic Asn1Class OPTIONAL,\n'
+        '  override Asn1Codec OPTIONAL, data OCTET STRING OPTIONAL, options Asn1Element OPTIONAL,\n'
+        '  string UTF8String OPTIONAL, list SEQUENCE OF Names OPTIONAL, ... }\n'
+        'int INTEGER ::= 5\nschema INTEGER ::= 6\ndouble INTEGER ::= 7\n');
+    for (var i = 0; i < taken.length; i++) {
+      names.write('${taken[i]} ::= ${shapes[i % shapes.length]}\n');
+    }
+    names.write('END\n');
+    // 1988: alternatives without a name. No tags of their own: the data tell them apart.
+    const old = 'Old DEFINITIONS ::= BEGIN\n'
+        'C ::= CHOICE { INTEGER, b BOOLEAN }\n'
+        'D ::= CHOICE { INTEGER, BOOLEAN, x NULL }\n'
+        'E ::= CHOICE { NULL, UTF8String, i INTEGER, ... }\n'
+        'F ::= CHOICE { C, OCTET STRING }\n'
+        'END\n';
+    final code = generateDart(['$names', old]);
+    expect(code.warnings, isEmpty);
+    final out = Directory.fromUri(_root.resolve('.dart_tool/generated_test_names/'));
+    if (out.existsSync()) {
+      out.deleteSync(recursive: true);
+    }
+    out.createSync(recursive: true);
+    for (final file in code.files) {
+      File('${out.path}${file.name}').writeAsStringSync(file.text);
+    }
+    File('${out.path}main.dart').writeAsStringSync(_namesProgram);
+    final root = Directory.fromUri(_root).path;
+    final analysis =
+        Process.runSync(Platform.resolvedExecutable, ['analyze', out.path], workingDirectory: root);
+    expect(analysis.exitCode, 0, reason: '${analysis.stdout}');
+    final run = Process.runSync(Platform.resolvedExecutable, ['${out.path}main.dart'],
+        workingDirectory: root);
+    expect(run.exitCode, 0, reason: '${run.stderr}');
+    expect(_lf(run.stdout as String).trim().split('\n'), List.filled(12, 'true'));
+  }, timeout: const Timeout(Duration(minutes: 10)));
 
   test('a certificate and a signed message, with the types of all the modules', () {
     // The types of every module of the tests are written, and are valid Dart.
@@ -466,6 +605,67 @@ void main() {
     expect(_lf(run.stdout as String).trim().split('\n'), ['true', 'true', 'true', 'true']);
   }, timeout: const Timeout(Duration(minutes: 10)));
 }
+
+// A program for the types with the names of Dart and of the library, and for the alternatives
+// without a name: values encoded and decoded.
+const _namesProgram = r'''
+import 'dart:typed_data';
+
+import 'package:miniber/miniber.dart' as miniber;
+
+import 'schema_asn1.dart';
+
+Uint8List bytes(List<int> octets) => Uint8List.fromList(octets);
+
+bool refused(void Function() body) {
+  try {
+    body();
+    return false;
+  } on miniber.Asn1ParseException {
+    return true;
+  }
+}
+
+void main() {
+  final names = Names(
+      int_: BigInt.one,
+      bool_: true,
+      double_: 1.5,
+      num_: 4,
+      class_: true,
+      schema2: BigInt.two,
+      value: TakenAsn1ClassField.bool_,
+      dynamic_: TakenAsn1ClassDouble_(2.5),
+      override: miniber.BitString(bytes([0x40]), 6),
+      options: TakenAsn1Element(int_: BigInt.from(9)),
+      string: 'a',
+      list: []);
+  final back = Names.decode(names.encode());
+  final chosen = back.dynamic_;
+  print(back.int_ == BigInt.one && back.bool_ && back.double_ == 1.5 && back.num_ == 4);
+  print(back.class_ && back.schema2 == BigInt.two && back.codec2 == null && back.string == 'a');
+  print(back.value == TakenAsn1ClassField.bool_ && back.override![TakenAsn1CodecBits.bool_]);
+  print(chosen is TakenAsn1ClassDouble_ && chosen.value == 2.5 && back.list!.isEmpty);
+  print(back.options!.int_ == BigInt.from(9) && back.options!.bool_ == null);
+  print(int_ + schema2 + double_ == 18 && TakenAsn1CodecBits.int_ == 0);
+  print(Names.fromJsonText(names.toJsonText()).encode().join() == names.encode().join());
+
+  // The alternative without a name is decoded and encoded; the others are as they were.
+  final number = C.decode(bytes([2, 1, 5]));
+  print(number is CValue && number.value == BigInt.from(5) && number.encode().join() == '215');
+  final flag = C.decode(bytes([1, 1, 255]));
+  print(flag is CB && flag.value && CB(false).encode().join() == '110' &&
+      refused(() => C.decode(bytes([4, 0]))) && refused(() => C.decode(bytes([2, 0]))));
+  print(D.decode(bytes([2, 1, 5])) is DValue && D.decode(bytes([1, 1, 0])) is DBoolean &&
+      D.decode(bytes([5, 0])) is DX && DValue(BigInt.one).encode().join() == '211');
+  final text = E.decode(bytes([12, 1, 65]));
+  print(E.decode(bytes([5, 0])) is EValue && EValue().encode().join() == '50' &&
+      text is EUtF8String && text.value == 'A' && E.decode(bytes([0x85, 0])) is EUnknown);
+  final inner = F.decode(bytes([2, 1, 5]));
+  print(inner is FC && inner.value is CValue && inner.encode().join() == '215' &&
+      F.decode(bytes([4, 0])) is FOctetString);
+}
+''';
 
 // A program for the types of the RFC modules: a certificate and a signed message decoded,
 // encoded again to the same bytes, and written as JSON and XML that read back to them.

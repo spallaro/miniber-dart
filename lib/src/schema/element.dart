@@ -40,6 +40,10 @@ final class Asn1Element {
   // The type of the contents constraint, when it depends on another component of the SEQUENCE.
   Asn1Type? _containedType;
 
+  // The nesting level, in the data, of the node the value was read from (inside its explicit
+  // tags).
+  int _depth = 1;
+
   // UTCTime and GeneralizedTime, as written.
   String? _timeText;
 

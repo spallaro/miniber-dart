@@ -99,12 +99,183 @@ void _checkContents(Node node, EncodingRules rules, Uint8List data, int baseOffs
     case 24: // GeneralizedTime
       _checkString(node, rules, type);
       _checkGeneralizedTime(node, rules);
+    case 8: // EXTERNAL
+      _constructedForm(node, rules, '8.18.1');
+    case 11: // EMBEDDED PDV
+      _constructedForm(node, rules, '8.17.1');
+    case 29: // CHARACTER STRING
+      _constructedForm(node, rules, '8.24.1');
+    case 14: // TIME
+    case 31: // DATE
+    case 32: // TIME-OF-DAY
+    case 33: // DATE-TIME
+    case 34: // DURATION
+      _primitiveForm(node, rules, '8.26');
+      _checkTimeText(node, rules, node._view);
+    case 35: // OID-IRI
+    case 36: // RELATIVE-OID-IRI
+      _primitiveForm(node, rules, type == 35 ? '8.21.1' : '8.22.1');
+      _checkIri(node, rules);
     default:
       if (isStringType(type)) {
         _checkString(node, rules, type);
         _checkCharacters(node, rules, type);
+      } else {
+        _fail(node, rules, 'universal tag number $type is not assigned (X.680, table 1)');
       }
   }
+}
+
+/// With DecodeOptions.noData the data holds identifier and length octets alone: what they say
+/// by themselves is checked as when the contents are there (the form of the universal types,
+/// the lengths that are fixed or can't be zero, end-of-contents octets out of place).
+void _checkWithoutContents(Node node, EncodingRules rules, _Reader reader) {
+  if (node._indefiniteLength && node.isConstructed) {
+    reader.openIndefinite++;
+  }
+  if (node._tagClass != Classes.universal) {
+    return;
+  }
+  final type = node._tagNumber;
+  switch (type) {
+    case 1: // BOOLEAN
+      _primitiveForm(node, rules, '8.2.1');
+      if (node._length != 1) {
+        _fail(node, rules, 'BOOLEAN must have one contents octet (8.2.1)');
+      }
+    case 2: // INTEGER
+    case 10: // ENUMERATED
+      _primitiveForm(node, rules, '8.3.1');
+      if (node._length == 0) {
+        _fail(node, rules, 'INTEGER must have at least one contents octet (8.3.1)');
+      }
+    case 5: // NULL
+      _primitiveForm(node, rules, '8.8.1');
+      if (node._length != 0) {
+        _fail(node, rules, 'NULL must have no contents (8.8.2)');
+      }
+    case 6: // OBJECT IDENTIFIER
+      _primitiveForm(node, rules, '8.19.1');
+      if (node._length == 0) {
+        node.readObjectIdentifier(); // the error of a value without contents
+      }
+    case 13: // RELATIVE-OID
+      _primitiveForm(node, rules, '8.20.1');
+      if (node._length == 0) {
+        node.readRelativeObjectIdentifier();
+      }
+    case 9: // REAL
+      _primitiveForm(node, rules, '8.5.1');
+    case 0: // end-of-contents
+      // The two octets 00 00 that end an indefinite length; anything else is out of place.
+      if (node.isConstructed ||
+          node._indefiniteLength ||
+          node._length != 0 ||
+          node._lengthOctetCount != 1 ||
+          node._identifierOctetCount != 1 ||
+          reader.openIndefinite == 0) {
+        _fail(node, rules, 'end-of-contents octets out of an indefinite-length encoding (8.1.5)');
+      }
+      reader.openIndefinite--;
+    case 16: // SEQUENCE
+      _constructedForm(node, rules, '8.9.1');
+    case 17: // SET
+      _constructedForm(node, rules, '8.11.1');
+    case 8: // EXTERNAL
+      _constructedForm(node, rules, '8.18.1');
+    case 11: // EMBEDDED PDV
+      _constructedForm(node, rules, '8.17.1');
+    case 29: // CHARACTER STRING
+      _constructedForm(node, rules, '8.24.1');
+    case 14: // TIME
+    case 31: // DATE
+    case 32: // TIME-OF-DAY
+    case 33: // DATE-TIME
+    case 34: // DURATION
+      _primitiveForm(node, rules, '8.26');
+      if (node._length == 0) {
+        _checkTimeText(node, rules, noBytes());
+      }
+    case 35: // OID-IRI
+    case 36: // RELATIVE-OID-IRI
+      _primitiveForm(node, rules, type == 35 ? '8.21.1' : '8.22.1');
+    default:
+      if (!isStringType(type)) {
+        _fail(node, rules, 'universal tag number $type is not assigned (X.680, table 1)');
+      }
+      if (node.isConstructed) {
+        if (rules == EncodingRules.der) {
+          _fail(node, rules, 'strings must use the primitive form (10.2)');
+        }
+        break; // CER: the segments are not there to be counted
+      }
+      if (rules == EncodingRules.cer && node._length > _cerSegmentSize) {
+        _fail(node, rules, 'strings longer than 1000 octets must be constructed (9.2)');
+      }
+      if (type == 3 && node._length == 0) {
+        _fail(node, rules, 'BIT STRING must have the unused bits octet (8.6.2)');
+      }
+  }
+}
+
+/// X.690 8.26: TIME, DATE, TIME-OF-DAY, DATE-TIME and DURATION are the characters of their value
+/// notation, which are visible ones and never none. The value itself is not read.
+void _checkTimeText(Node node, EncodingRules rules, Uint8List contents) {
+  var valid = contents.isNotEmpty;
+  for (final b in contents) {
+    valid = valid && b >= 0x21 && b <= 0x7e;
+  }
+  if (!valid) {
+    _fail(
+        node, rules, 'the contents are not a valid ${universalName(node._tagNumber)} (X.690 8.26)');
+  }
+}
+
+/// X.690 8.21 and 8.22: OID-IRI and RELATIVE-OID-IRI are UTF-8 text. The value itself is not
+/// read.
+void _checkIri(Node node, EncodingRules rules) {
+  try {
+    const Utf8Decoder().convert(node._view);
+  } on FormatException {
+    _fail(
+        node,
+        rules,
+        'the contents are not a valid ${universalName(node._tagNumber)} '
+        '(X.690 ${node._tagNumber == 35 ? '8.21' : '8.22'})');
+  }
+}
+
+/// X.690 11.3.2: after the first octet, [-] digits ".E" exponent. The mantissa has no leading
+/// zeros and doesn't end with 0 (zero is a REAL without contents); the exponent is "+0", or
+/// [-] digits without leading zeros.
+bool _isCanonicalDecimal(Uint8List c) {
+  bool digit(int at) => at < c.length && c[at] >= 0x30 && c[at] <= 0x39;
+  var pos = 1;
+  if (pos < c.length && c[pos] == 0x2d) {
+    pos++;
+  }
+  final mantissa = pos;
+  while (digit(pos)) {
+    pos++;
+  }
+  if (pos == mantissa || c[mantissa] == 0x30 || c[pos - 1] == 0x30) {
+    return false;
+  }
+  if (pos + 1 >= c.length || c[pos] != 0x2e || c[pos + 1] != 0x45) {
+    return false;
+  }
+  pos += 2;
+  if (c.length - pos == 2 && c[pos] == 0x2b && c[pos + 1] == 0x30) {
+    return true;
+  }
+  if (pos < c.length && c[pos] == 0x2d) {
+    pos++;
+  }
+  final exponent = pos;
+  while (digit(pos)) {
+    pos++;
+  }
+  return pos == c.length && pos > exponent && c[exponent] != 0x30;
 }
 
 void _checkReal(Node node, EncodingRules rules) {
@@ -121,6 +292,13 @@ void _checkReal(Node node, EncodingRules rules) {
     }
     if (first != 0x03) {
       _fail(node, rules, 'a decimal REAL must use the NR3 form (11.3.2)');
+    }
+    if (!_isCanonicalDecimal(c)) {
+      _fail(
+          node,
+          rules,
+          'a decimal REAL must be written as mantissa, ".E" and exponent, with no digit, sign '
+          'or space that can be left out (11.3.2)');
     }
     node.readReal();
     return;
@@ -211,6 +389,11 @@ void _checkString(Node node, EncodingRules rules, int type) {
   }
   if (total <= _cerSegmentSize) {
     _fail(node, rules, 'strings of up to 1000 octets must be primitive (9.2)');
+  }
+  final last = segments[segments.length - 1];
+  if (last._length == (bitString ? 1 : 0)) {
+    // The same value without this segment is the one way to write it.
+    _fail(last, rules, 'the last segment must not be empty (9.2)');
   }
 }
 

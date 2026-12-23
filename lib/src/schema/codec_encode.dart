@@ -70,7 +70,7 @@ BigInt _toInteger(Asn1Type t, Object? value, String path) {
   if (value is String) {
     final named = t.namedNumbers.find((n) => n.name == value);
     if (named == null) {
-      throw ArgumentError('$path: $value is not a named number of $t.');
+      throw ArgumentError('$path: ${shortened(value)} is not a named number of $t.');
     }
     return named.number;
   }
@@ -92,7 +92,7 @@ BitString _toBitString(Asn1Type t, Object? value, String path) {
     for (final name in value.cast<String>()) {
       final named = t.namedNumbers.find((n) => n.name == name);
       if (named == null || named.number < BigInt.zero || named.number > _int32Maximum) {
-        throw ArgumentError('$path: $name is not a named bit of $t.');
+        throw ArgumentError('$path: ${shortened(name)} is not a named bit of $t.');
       }
       positions.add(named.number.toInt());
     }
@@ -190,6 +190,20 @@ Object? _normalize(Asn1Type? type, Object? given) {
   } on ArgumentError {
     return value;
   }
+}
+
+/// The time a value given for a UTCTime or GeneralizedTime is, to compare with the DEFAULT.
+Asn1Time? _timeGiven(Asn1Type? definition, Object? given) {
+  if (definition == null || definition.kind != Asn1TypeKind.time) {
+    return null;
+  }
+  final value = given is Asn1Element ? given.value : given;
+  return switch (value) {
+    Asn1Time() => value,
+    DateTime() => Asn1Time.fromDateTime(value),
+    String() => _timeOf(definition, value),
+    _ => null,
+  };
 }
 
 final class _SchemaEncoder {
@@ -324,7 +338,7 @@ final class _SchemaEncoder {
         final name = _componentName(t, alternative) ?? alternative;
         final c = t.components.find((x) => x.name == name);
         if (c == null) {
-          throw ArgumentError('$path: $alternative is not an alternative of $t.');
+          throw ArgumentError('$path: ${shortened(alternative)} is not an alternative of $t.');
         }
         return build(c.type, chosen, '$path.${c.name}');
       default:
@@ -349,7 +363,7 @@ final class _SchemaEncoder {
     for (final MapEntry(:key, value: given) in pairs.entries) {
       final name = _componentName(t, key);
       if (name == null) {
-        throw ArgumentError('$path: $key is not a component of $t.');
+        throw ArgumentError('$path: ${shortened(key)} is not a component of $t.');
       }
       values[name] = given;
     }
@@ -385,8 +399,7 @@ final class _SchemaEncoder {
         continue;
       }
       final built = build(c.type, _withTable(c, v, '$path.${c.name}'), '$path.${c.name}');
-      final sameAs = written != null && _isStructuredDefault(definition) ? _defaultNodeOf(c) : null;
-      if (sameAs != null && _sameEncoding(sameAs, built)) {
+      if (written != null && _isTheDefault(c, built, _timeGiven(definition, v))) {
         continue;
       }
       nodes.add(built);

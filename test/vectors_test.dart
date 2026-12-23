@@ -17,14 +17,14 @@ import 'support/vectors.dart';
 
 final File vectorsFile = File('test/data/NodeVectors.txt');
 
-void _same(String name, Outcome Function(List<String> lines) compare) {
+void _same(String name, Outcome Function(List<String> lines) compare, [int atLeast = 100]) {
   test(name, () {
     final outcome = compare(linesOf(vectorsFile.readAsStringSync(encoding: latin1)));
     final difference = outcome.difference;
     if (difference != null) {
       fail(difference);
     }
-    check(outcome.count > 100, 'Only ${outcome.count} cases found.');
+    check(outcome.count > atLeast, 'Only ${outcome.count} cases found.');
     printOnFailure('${outcome.count} cases');
   });
 }
@@ -32,6 +32,10 @@ void _same(String name, Outcome Function(List<String> lines) compare) {
 void main() {
   _same('decode: the same results as the .NET library', compareDecoding);
   _same('build: the same results as the .NET library', compareBuilding);
+  _same('headers alone, with the strict rules: the same results as the .NET library',
+      compareHeaders, 40);
+  _same('contents read as nodes, with limits: the same results as the .NET library',
+      compareContents, 5);
 
   test('decode: lazily, the same nodes and the same errors', () {
     final outcome = compareLazy(linesOf(vectorsFile.readAsStringSync(encoding: latin1)));

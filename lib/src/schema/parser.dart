@@ -208,7 +208,7 @@ class _Parser {
     final tokens = _tokens;
     final start = _pos;
     final first = _peek();
-    final pending = (String name) => module._pendingSets.any((p) => p.name == name);
+    final pending = (String name) => module._pendingSetNames.contains(name);
     try {
       if (first.isTypeReference) {
         if (_peek(1).isText('::=')) {
@@ -330,6 +330,7 @@ class _Parser {
           _pos += after + 1;
           module._pendingSets.add(
               _PendingSet(first.text, governor, governorModule, _pos, first.line, first.column));
+          module._pendingSetNames.add(first.text);
           module._unsupportedNames.add(first.text); // not a type either
           _skipBalanced('{', '}');
           return;
@@ -354,6 +355,7 @@ class _Parser {
                 _PendingSet(first.text, _peek(1).text, null, close + 2, first.line, first.column);
             set.governorArguments = _pos + 2;
             module._pendingSets.add(set);
+            module._pendingSetNames.add(first.text);
             module._unsupportedNames.add(first.text);
             _pos = close + 2;
             _skipBalanced('{', '}');
@@ -1173,7 +1175,7 @@ class _Parser {
     if (module.types.containsKey(name.text) ||
         module.classes.containsKey(name.text) ||
         module._parameterized.containsKey(name.text) ||
-        module._pendingSets.any((p) => p.name == name.text)) {
+        module._pendingSetNames.contains(name.text)) {
       throw _error('Type ${name.text} is defined twice.', name);
     }
     module.types[name.text] = type;
@@ -2029,19 +2031,28 @@ bool _isInt32(String text) =>
 /// component has that name: so every component can be given, and found.
 void _nameUnnamed(List<Asn1Component> components) {
   var first = true;
+  // The names taken, and for each name given here the next number to try: found once, not
+  // looked for again among all the components for each one.
+  Set<String>? names;
+  Map<String, int>? next;
   for (final c in components) {
     if (c.name.isNotEmpty || c._componentsOf != null) continue;
     if (first) {
       first = false;
       continue;
     }
+    names ??= {for (final x in components) x.name};
+    next ??= {};
     var typeName = c.type.referenceName ?? c.type.kind.label;
     typeName = typeName.substring(typeName.lastIndexOf('.') + 1);
     final baseName = typeName[0].toLowerCase() + typeName.substring(1);
     var name = baseName;
-    for (var n = 2; components.any((x) => x.name == name); n++) {
+    var n = next[baseName] ?? 2;
+    for (; names.contains(name); n++) {
       name = '$baseName$n';
     }
+    next[baseName] = n;
     c._name = name;
+    names.add(name);
   }
 }

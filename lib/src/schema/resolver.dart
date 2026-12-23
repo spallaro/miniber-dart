@@ -91,9 +91,12 @@ final class Asn1Schema {
   /// encoded, SET in tag order and SET OF in encoding order. [DecodeOptions.checkConstraints]
   /// checks the constraints of the schema. [definedBy] gives the types for ANY DEFINED BY: the
   /// key is the value of the identifying component (dotted OBJECT IDENTIFIER, or INTEGER); see
-  /// [Asn1Element.definedValue].
+  /// [Asn1Element.definedValue]. [maxDepth] and [maxNodes] are the limits of the function
+  /// `decode`: they hold for the nodes read from the contents of a string too (CONTAINING),
+  /// whose levels go on from the string and whose nodes count with the others.
   ///
-  /// Throws [Asn1ParseException] when the data is not a valid value of the type.
+  /// Throws [Asn1ParseException] when the data is not a valid value of the type, or is beyond
+  /// the limits.
   Asn1Element decode(
     Uint8List data,
     Object type, {
@@ -146,21 +149,28 @@ final class Asn1Schema {
   /// (e.g. a DEFAULT value written in BER is left out). For a byte-for-byte copy of BER data
   /// encode `element.node` with [EncodingRules.ber]. Elements are read-only: to change a value,
   /// give [encode] a map mixing decoded elements and new values.
+  ///
+  /// Throws [Asn1ParseException] when the contents of a value are not valid and were not checked
+  /// when it was decoded: a character that a string type doesn't allow.
   Uint8List encodeElement(Asn1Element element, {EncodingRules rules = EncodingRules.der}) =>
-      _encodeValue(this, element.type, element, rules, false);
+      tree.encode([_buildDecoded(() => _buildNode(this, element.type, element))], rules);
 
   /// Writes a value of the given type as JSON, by the JSON Encoding Rules (X.697): [type] and
   /// [value] are those of [encode]. With [indented] the text is on several lines.
   ///
-  /// Throws [ArgumentError] when the value doesn't fit the type.
+  /// Throws [ArgumentError] when the value doesn't fit the type. Throws [Asn1ParseException]
+  /// for an INTEGER of more than 4096 characters, which [fromJson] doesn't read, and, for a
+  /// [value] that is a decoded element, for what the data caused, as for [elementToJson].
   String toJson(Object type, Object? value, {bool indented = false}) =>
-      _toJson(_elementOf(this, type, value), indented);
+      _toJson(_elementOf(this, type, value), indented, _isDecoded(type, value));
 
   /// Writes a decoded element as JSON (X.697). With [indented] the text is on several lines.
   ///
   /// Throws [Asn1ParseException] when the contents of a value are not valid and were not checked
-  /// when it was decoded: a REAL that is not a number.
-  String elementToJson(Asn1Element element, {bool indented = false}) => _toJson(element, indented);
+  /// when it was decoded (a REAL that is not a number), and for an INTEGER of more than 4096
+  /// characters, which [fromJson] doesn't read.
+  String elementToJson(Asn1Element element, {bool indented = false}) =>
+      _toJson(element, indented, true);
 
   /// Reads the JSON of a value of the given type (X.697). The element is the one [decode] gives
   /// for the DER encoding of the value; [DecodeOptions.checkConstraints] checks the constraints
@@ -174,16 +184,19 @@ final class Asn1Schema {
   /// and [value] are those of [encode]. With [indented] the text is on several lines.
   ///
   /// Throws [ArgumentError] when the value doesn't fit the type, or holds a character that XML
-  /// can't have.
+  /// can't have. Throws [Asn1ParseException] for an INTEGER of more than 4096 characters, which
+  /// [fromXml] doesn't read, and, for a [value] that is a decoded element, for what the data
+  /// caused, as for [elementToXml].
   String toXml(Object type, Object? value, {bool indented = false}) =>
-      _toXml(_elementOf(this, type, value), indented);
+      _toXml(_elementOf(this, type, value), indented, _isDecoded(type, value));
 
   /// Writes a decoded element as XML (X.693). With [indented] the text is on several lines.
   ///
-  /// Throws [ArgumentError] when a string holds a character that XML can't have, and
-  /// [Asn1ParseException] when the contents of a value are not valid and were not checked when
-  /// it was decoded.
-  String elementToXml(Asn1Element element, {bool indented = false}) => _toXml(element, indented);
+  /// Throws [Asn1ParseException] when a string holds a character that XML can't have, when the
+  /// contents of a value are not valid and were not checked when it was decoded, and for an
+  /// INTEGER of more than 4096 characters, which [fromXml] doesn't read.
+  String elementToXml(Asn1Element element, {bool indented = false}) =>
+      _toXml(element, indented, true);
 
   /// Reads the XML of a value of the given type (X.693). The element is the one [decode] gives
   /// for the DER encoding of the value; [DecodeOptions.checkConstraints] checks the constraints
@@ -506,6 +519,20 @@ class _Resolver {
     for (final type in _instanceTypes()) {
       _walk(type, _checkDefaultNesting);
     }
+    // A constraint can't include the type it is written for (needs the values).
+    final List<Asn1Type> constrained = [];
+    final addConstrained = (Asn1Type type) {
+      if (type.constraint != null) constrained.add(type);
+    };
+    for (final module in _modules) {
+      for (final type in module.types.values) {
+        _walk(type, addConstrained);
+      }
+    }
+    for (final type in _instanceTypes()) {
+      _walk(type, addConstrained);
+    }
+    _checkContainedSubtypes(_schema, constrained);
     // The text of the modules is no longer needed.
     for (final module in _modules) {
       module._tokens = null;
@@ -571,6 +598,15 @@ class _Resolver {
   // Every object, those written in place inside sets and other objects included.
   final List<Asn1Object> _allObjects = [];
   final List<Asn1ObjectSet> _allSets = [];
+
+  // The same, to tell at once if one is there.
+  final Set<Asn1Object> _knownObjects = Set.identity();
+  final Set<Asn1ObjectSet> _knownSets = Set.identity();
+
+  // The objects in all the sets, counted in each set that lists them.
+  int _objectsInSets = 0;
+
+  final Map<Asn1Object, Asn1Value?> _uniqueValues = Map.identity();
 
   /// A class with a definition among the given modules, by the name written in a module.
   Asn1Class? _findClass(String name, String? qualifier, Asn1Module module) {
@@ -729,6 +765,7 @@ class _Resolver {
         _collectSet(set);
       }
       module._pendingSets.length = 0;
+      module._pendingSetNames.clear();
     }
   }
 
@@ -740,12 +777,13 @@ class _Resolver {
   final _instances = Map<String, Asn1Type>();
 
   void _expandParameterized() {
-    final List<Asn1Type> pending = [];
-    final find = (Asn1Type root) => _walk(root, (t) {
+    final List<({Asn1Type type, int depth})> pending = [];
+    final findAt = (Asn1Type root, int depth) => _walk(root, (t) {
           if (t._argumentsStart >= 0 && t.target == null && t.kind == Asn1TypeKind.reference) {
-            pending.add(t);
+            pending.add((type: t, depth: depth));
           }
         });
+    final find = (Asn1Type root) => findAt(root, 1);
     for (final module in _modules) {
       for (final type in _classTypes(module)) {
         find(type);
@@ -761,7 +799,8 @@ class _Resolver {
       find(type);
     }
     for (var next = 0; next < pending.length; next++) {
-      final use = pending[next];
+      final use = pending[next].type;
+      final depth = pending[next].depth;
       if (use.target != null) {
         continue;
       }
@@ -776,11 +815,16 @@ class _Resolver {
               'Parameterized types expanded more than $_maxExpansions times: ${use.referenceName}{...} never ends.',
               use);
         }
+        if (depth > _maxInstantiationDepth) {
+          throw _error(
+              'Parameterized types used one in the other for more than $_maxInstantiationDepth levels: ${use.referenceName}{...} never ends.',
+              use);
+        }
         try {
           final before = _instances.length;
           use.target = _instantiate(use, definition);
           if (_instances.length > before) {
-            find(use.target!); // the parameterized types it uses in turn
+            findAt(use.target!, depth + 1); // the parameterized types it uses in turn
           }
           continue;
         } catch (ex) {
@@ -1050,12 +1094,12 @@ class _Resolver {
 
   void _collectArguments(List<_Argument> given) {
     for (final argument in given) {
-      if (argument.objectSet != null && !_allSets.contains(argument.objectSet)) {
+      if (argument.objectSet != null && !_knownSets.contains(argument.objectSet)) {
         _collectSet(argument.objectSet!);
       }
       if (argument.object != null &&
           argument._reference == null &&
-          !_allObjects.contains(argument.object)) {
+          !_knownObjects.contains(argument.object)) {
         _collect(argument.object!);
       }
     }
@@ -1265,6 +1309,7 @@ class _Resolver {
 
   void _collect(Asn1Object item) {
     _allObjects.add(item);
+    _knownObjects.add(item);
     for (final setting in item.settings) {
       if (setting.object != null) _collect(setting.object!);
       if (setting.objectSet != null) _collectSet(setting.objectSet!);
@@ -1273,9 +1318,10 @@ class _Resolver {
 
   void _collectSet(Asn1ObjectSet set) {
     _allSets.add(set);
+    _knownSets.add(set);
     for (final top in set._elements) {
       for (final element in top.all()) {
-        if (element.object != null && !_allObjects.contains(element.object)) {
+        if (element.object != null && !_knownObjects.contains(element.object)) {
           _collect(element.object!);
         }
       }
@@ -1369,6 +1415,14 @@ class _Resolver {
       throw Asn1SchemaException(
           'Object set ${set.name} refers back to itself.', set.module.name, set.line, set.column);
     }
+    if (visiting.length >= _maxSetNesting) {
+      // Each set is read inside the one that includes it: the stack has an end.
+      throw Asn1SchemaException(
+          'Object sets that include other object sets, more than $_maxSetNesting levels: ${set.name ?? 'a set'} never ends.',
+          set.module.name,
+          set.line,
+          set.column);
+    }
     visiting.add(set);
     final List<Asn1Object> objects = [];
     final seen = Set<Asn1Object>();
@@ -1387,6 +1441,13 @@ class _Resolver {
         }
       }
     }
+    // A set can include another, which includes another: each one lists all its objects, and a
+    // chain of them takes a memory that grows with the square of its length.
+    _objectsInSets += objects.length;
+    if (_objectsInSets > _maxObjectsInSets) {
+      throw Asn1SchemaException('The object sets hold more than $_maxObjectsInSets objects in all.',
+          set.module.name, set.line, set.column);
+    }
     set.objects = objects;
     visiting.remove(set);
     done.add(set);
@@ -1399,8 +1460,12 @@ class _Resolver {
       Set<Asn1ObjectSet> visiting) {
     List<Asn1Object> result = [];
     final leftOut = set.name != null ? ' ' + set.name! : '';
+    final seen = _SameObjects(_uniqueValues);
     final add = (Asn1Object item) {
-      if (!result.any((o) => _same(o, item))) result.add(item);
+      if (!seen.contains(item)) {
+        result.add(item);
+        seen.add(item);
+      }
     };
     if (element.allOfClass) {
       // ALL: the objects of the class that have a name in the modules given. Others can be met
@@ -1418,8 +1483,8 @@ class _Resolver {
     } else if (element.intersection != null) {
       result = _evaluate(element.intersection![0], set, done, visiting);
       for (final part in element.intersection!.sublist(1)) {
-        final other = _evaluate(part, set, done, visiting);
-        result = result.where((o) => other.any((x) => _same(x, o))).toList();
+        final other = _SameObjects(_uniqueValues, _evaluate(part, set, done, visiting));
+        result = result.where(other.contains).toList();
       }
     } else if (element.object != null) {
       result.add(element.object!);
@@ -1467,8 +1532,8 @@ class _Resolver {
       }
     }
     if (element.except != null) {
-      final without = _evaluate(element.except!, set, done, visiting);
-      result = result.where((o) => !without.any((x) => _same(x, o))).toList();
+      final without = _SameObjects(_uniqueValues, _evaluate(element.except!, set, done, visiting));
+      result = result.where((o) => !without.contains(o)).toList();
     }
     return result;
   }
@@ -1656,16 +1721,28 @@ class _Resolver {
         throw _error('COMPONENTS OF in a $kind must refer to a $kind.', c._componentsOf!);
       }
       if (++_expandDepth > _Parser._maxNesting) {
-        throw _error('COMPONENTS OF nested more than ${_Parser._maxNesting} levels.', c._componentsOf!);
+        throw _error(
+            'COMPONENTS OF nested more than ${_Parser._maxNesting} levels.', c._componentsOf!);
       }
       _expand(of);
       _expandDepth--;
       // X.690 25.5: only the root components are included, as copies (they may be re-tagged).
       for (final included in of.components) {
         if (!included.isExtensionAddition) {
+          // A type can include another twice over, which includes another twice over: the
+          // components double at every level.
+          if (components.length >= _maxComponents) {
+            throw _error(
+                "A type with COMPONENTS OF can't have more than $_maxComponents components.", type);
+          }
           components.add(included._withType(included.type._clone(), c.isExtensionAddition));
         }
       }
+    }
+    if (components.length > _maxComponents &&
+        type._parsedComponents.any((c) => c._componentsOf != null)) {
+      throw _error(
+          "A type with COMPONENTS OF can't have more than $_maxComponents components.", type);
     }
     // X.680 25.3: AUTOMATIC TAGS tags the components [0], [1]... if none of the root components
     // written in this type has a tag.
@@ -1702,7 +1779,9 @@ class _Resolver {
   void _expandInside(Asn1Type? inside) {
     var type = inside;
     while (type != null && type.kind != Asn1TypeKind.reference) {
-      if (type.kind == Asn1TypeKind.sequence || type.kind == Asn1TypeKind.set || type.kind == Asn1TypeKind.choice) {
+      if (type.kind == Asn1TypeKind.sequence ||
+          type.kind == Asn1TypeKind.set ||
+          type.kind == Asn1TypeKind.choice) {
         _expand(type);
         return;
       }
@@ -1750,6 +1829,16 @@ class _Resolver {
     }
     if (type.namedNumbers.isNotEmpty) {
       _resolveNamedNumbers(type);
+      if (type.kind == Asn1TypeKind.bitString) {
+        // The number of a bit is its place in the string: a value with the bit set has all the
+        // octets before it.
+        for (final bit in type.namedNumbers) {
+          if (bit.number < BigInt.zero || bit.number > _maxNamedBit) {
+            throw _error(
+                '${bit.name}: the number of a named bit must be from 0 to $_maxNamedBit.', type);
+          }
+        }
+      }
     }
   }
 
@@ -2071,6 +2160,21 @@ class _Resolver {
     if (arcs.isEmpty || !relative && arcs.length < 2) {
       throw _errorAt('An OBJECT IDENTIFIER needs at least two components.', value, module);
     }
+    // A value can start with another, which starts with another: each one is written whole, and
+    // a chain of them takes a memory that grows with the square of its length.
+    if (arcs.length > _maxOidComponents) {
+      throw _errorAt(
+          'An OBJECT IDENTIFIER value of more than $_maxOidComponents components is not supported.',
+          value,
+          module);
+    }
+    // What no encoding can hold.
+    if (arcs.any((a) => a > _maxOidComponent)) {
+      throw _errorAt(
+          '${relative ? 'RELATIVE-OID' : 'OBJECT IDENTIFIER'} arc too large (maximum 64 octets).',
+          value,
+          module);
+    }
     return arcs.join('.');
   }
 
@@ -2164,22 +2268,6 @@ bool _isUntaggedChoiceLike(Asn1Type type) {
     t = t.target;
   }
   return false;
-}
-
-/// Two objects are the same if they are one object, or have the same value in the UNIQUE field of
-/// their class (an object written in place twice).
-bool _same(Asn1Object a, Asn1Object b) {
-  if (a == b) {
-    return true;
-  }
-  final unique =
-      a.objectClass == b.objectClass ? a.objectClass.fields.find((f) => f.isUnique) : null;
-  final x = unique != null ? a.get(unique.name)?.value : null;
-  final y = unique != null ? b.get(unique.name)?.value : null;
-  return x != null &&
-      y != null &&
-      (x.objectIdentifier != null && x.objectIdentifier == y.objectIdentifier ||
-          x.number != null && x.number == y.number);
 }
 
 /// A resolved value assignment whose value stayed null because of a missing module.
@@ -2276,5 +2364,82 @@ bool _defines(Asn1Module module, String name) {
       module._parameterizedValues.containsKey(name) ||
       module._parameterizedClasses.containsKey(name) ||
       module._unsupportedNames.contains(name) ||
-      module._pendingSets.any((p) => p.name == name);
+      module._pendingSetNames.contains(name);
+}
+
+/// A parameterized type used in a parameterized type, used in another: how many levels are read.
+/// What is given for a parameter can hold the parameter of the level before more than once, and
+/// be twice as large at every level; real modules have a few levels.
+const _maxInstantiationDepth = 16;
+
+// The components a type can have, once those of COMPONENTS OF are in it.
+const _maxComponents = 10000;
+
+// The objects the object sets of the modules can hold, counted in each set that lists them.
+const _maxObjectsInSets = 1000000;
+
+// A set that includes a set that includes a set, written before them: how far it is followed.
+const _maxSetNesting = 100;
+
+// The largest number a named bit can have: a string of 128 KiB.
+final BigInt _maxNamedBit = BigInt.from(1048575);
+
+// The components an OBJECT IDENTIFIER or RELATIVE-OID value can have in a module.
+const _maxOidComponents = 256;
+
+// The largest component: 64 octets of 7 bits.
+final BigInt _maxOidComponent = (BigInt.one << 448) - BigInt.one;
+
+/// Objects that are the same as one of those given (see [_same]): found at once, however many
+/// they are. A set that includes a set that includes a set compares each object with all the
+/// others otherwise.
+final class _SameObjects {
+  _SameObjects(this._uniqueValues, [Iterable<Asn1Object> objects = const []]) {
+    objects.forEach(add);
+  }
+
+  final Set<Asn1Object> _items = Set.identity();
+  final Map<Asn1Class, Set<String>> _identifiers = Map.identity();
+  final Map<Asn1Class, Set<BigInt>> _numbers = Map.identity();
+
+  // What each object gives for the UNIQUE field of its class: looked for once.
+  final Map<Asn1Object, Asn1Value?> _uniqueValues;
+
+  Asn1Value? _uniqueValue(Asn1Object item) {
+    if (!_uniqueValues.containsKey(item)) {
+      final unique = item.objectClass.fields.find((f) => f.isUnique);
+      _uniqueValues[item] = unique != null ? item.get(unique.name)?.value : null;
+    }
+    return _uniqueValues[item];
+  }
+
+  bool contains(Asn1Object item) {
+    if (_items.contains(item)) {
+      return true;
+    }
+    final value = _uniqueValue(item);
+    if (value == null) {
+      return false;
+    }
+    final identifier = value.objectIdentifier;
+    final number = value.number;
+    return identifier != null &&
+            (_identifiers[item.objectClass]?.contains(identifier) ?? false) ||
+        number != null && (_numbers[item.objectClass]?.contains(number) ?? false);
+  }
+
+  void add(Asn1Object item) {
+    if (!_items.add(item)) {
+      return;
+    }
+    final value = _uniqueValue(item);
+    final identifier = value?.objectIdentifier;
+    if (identifier != null) {
+      (_identifiers[item.objectClass] ??= {}).add(identifier);
+    }
+    final number = value?.number;
+    if (number != null) {
+      (_numbers[item.objectClass] ??= {}).add(number);
+    }
+  }
 }

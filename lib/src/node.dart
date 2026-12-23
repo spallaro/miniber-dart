@@ -184,18 +184,25 @@ final class Node {
 
   /// The contents read as nodes, or null when they are not nodes: some values hold a whole
   /// encoding (the contents of an OCTET STRING, of a BIT STRING), and this reads it.
-  Nodes? tryParseSubNodes([DecodeOptions options = DecodeOptions.none]) {
+  ///
+  /// [maxDepth] and [maxNodes] are the limits of [decode], for the nodes read here: those the
+  /// contents are made of are level 1. The limits of the decode the node came from are not
+  /// known here: give them again. Contents beyond the limits are not nodes: null.
+  Nodes? tryParseSubNodes(
+      [DecodeOptions options = DecodeOptions.none,
+      int maxDepth = defaultMaxDepth,
+      int maxNodes = noNodeLimit]) {
     try {
       // A decoded node: its contents are read where they are, in the buffer the node already
       // refers to, without copying them again.
       final source = _source;
       if (source != null) {
         return _readNodes(source, _contentsStart, _contentsLength, _offset + _headerLength,
-            options | DecodeOptions.noCopy, defaultMaxDepth, noNodeLimit);
+            options | DecodeOptions.noCopy, maxDepth, maxNodes);
       }
       final bytes = contents ?? noBytes();
       return _readNodes(
-          bytes, 0, bytes.length, _offset + _headerLength, options, defaultMaxDepth, noNodeLimit);
+          bytes, 0, bytes.length, _offset + _headerLength, options, maxDepth, maxNodes);
     } on Asn1ParseException {
       // The contents are not TLVs: that is the answer. Errors of the caller (invalid options)
       // are not caught.
@@ -595,8 +602,12 @@ final class Node {
       throw _error('invalid decimal REAL form 0x${hex2(first)}');
     }
     // ISO 6093 allows a comma as the decimal mark, and leading spaces.
-    final text = _trimWhiteSpace(String.fromCharCodes(c, 1)).replaceAll(',', '.');
-    final value = text.isEmpty || text.length > 400 ? null : _parseDecimal(text);
+    var start = 1;
+    while (start < c.length && c[start] == 0x20) {
+      start++;
+    }
+    final text = String.fromCharCodes(c, start).replaceAll(',', '.');
+    final value = text.length > 400 ? null : _parseDecimal(text);
     if (value == null) {
       throw _error('invalid decimal REAL value');
     }

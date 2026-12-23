@@ -19,6 +19,28 @@ class _Context {
   String? reason;
   int depth = 0;
 
+  // The answers found in this test for the types included, by type and value, each with what
+  // was not allowed.
+  Map<Asn1Type, Map<Object, ({_Answer answer, String? reason})>>? _answers;
+
+  static const Object _noValue = _Sentinel('no value');
+
+  _Answer? known(Asn1Type type, Object? value) {
+    final found = _answers?[type]?[value ?? _noValue];
+    if (found == null) {
+      return null;
+    }
+    if (found.answer == _Answer.no) {
+      reason = found.reason;
+    }
+    return found.answer;
+  }
+
+  void remember(Asn1Type type, Object? value, _Answer answer) {
+    ((_answers ??= Map.identity())[type] ??= {})[value ?? _noValue] =
+        (answer: answer, reason: answer == _Answer.no ? reason : null);
+  }
+
   final Asn1Type? Function(String name, Asn1Module module) findType;
   final _Answer Function(Asn1Type type, Object? value, _Context context) testType;
   _Context(this.findType, this.testType);
@@ -271,6 +293,33 @@ class _WithComponents implements _Asn1Constraint {
       }
     }
     return result;
+  }
+}
+
+/// Adds the types a constraint includes for the value itself (contained subtypes), in the order
+/// they are written: not those for its size or for what is inside it.
+void _addContained(_Asn1Constraint? constraint, List<_Contained> found) {
+  switch (constraint) {
+    case _Contained():
+      found.add(constraint);
+    case _From():
+      // The characters of a string of one character are the string.
+      _addContained(constraint._inner, found);
+    case _Union():
+      for (final part in constraint._parts) {
+        _addContained(part, found);
+      }
+    case _Intersection():
+      for (final part in constraint._parts) {
+        _addContained(part, found);
+      }
+    case _Except():
+      _addContained(constraint._included, found);
+      _addContained(constraint._excluded, found);
+    case _Extensible():
+      _addContained(constraint._root, found);
+    default:
+      break;
   }
 }
 

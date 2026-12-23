@@ -52,7 +52,9 @@ final class GeneratedCode {
 /// Throws [Asn1SchemaException] when the modules are not valid.
 GeneratedCode generateDart(Iterable<String> texts,
     {GenerateOptions options = const GenerateOptions()}) {
-  final list = texts.toList();
+  // The modules are read as the generated code will read them: with one line feed for each line
+  // break, whatever the file had and whatever the file of the generated code will have.
+  final list = [for (final text in texts) text.replaceAll('\r\n', '\n')];
   final schema = Asn1Schema.parse(list);
   _checkListsOfThemselves(schema);
   return _Generator(schema, options).run(list);
@@ -223,8 +225,10 @@ String _lowerName(String name) {
   return text.substring(0, lowered).toLowerCase() + text.substring(lowered);
 }
 
-// Words that can't be the name of a field or of a constant.
+// Words that can't be the name of a field or of a constant: those of the language, and the
+// types the generated classes name beside their fields.
 const _reservedWords = {
+  'int', 'double', 'num', 'bool',
   'abstract', 'as', 'assert', 'await', 'break', 'case', 'catch', 'class', //
   'const', 'continue', 'covariant', 'default', 'deferred', 'do', 'dynamic', 'else', 'enum',
   'export', 'extends', 'extension', 'external', 'factory', 'false', 'final', 'finally', 'for',
@@ -257,7 +261,12 @@ const _libraryNames = {
   'ArgumentError', 'RangeError', 'FormatException', 'UnsupportedError', 'TypeError',
   'Uint8List', 'ByteData', 'Node', 'Nodes', 'Tag', 'BitString', 'Classes', 'ContentTypes',
   'DecodeOptions', 'EncodingRules', 'UniversalTypes', 'GenerateOptions', 'GeneratedCode',
-  'GeneratedFile',
+  'GeneratedFile', 'Asn1Choice', 'Asn1Class', 'Asn1ClassField', 'Asn1Codec', 'Asn1Component',
+  'Asn1Diagnostic', 'Asn1Element', 'Asn1FieldKind', 'Asn1FieldSetting', 'Asn1Fields',
+  'Asn1Module', 'Asn1NamedNumber', 'Asn1Object', 'Asn1ObjectSet', 'Asn1ParseException',
+  'Asn1Schema', 'Asn1SchemaException', 'Asn1SyntaxItem', 'Asn1TagDefault', 'Asn1TagMode',
+  'Asn1Time', 'Asn1Type', 'Asn1TypeKind', 'Asn1Value', 'Asn1ValueAssignment', 'Asn1ValueKind',
+  'UnexpectedEndOfStreamException',
   // Small letters: constants could take them.
   'schema', 'decode', 'encode', 'defaultMaxDepth', 'maxEncodingDepth', 'noNodeLimit',
   'generateDart', 'print', 'identical', 'identityHashCode', 'int', 'double', 'num', 'bool',
@@ -281,17 +290,24 @@ String _uniqueName(String name, Set<String> used) {
   final members = <_Member>[];
   var skipped = 0;
   final used = {..._memberNames};
+  var unnamedSeen = false;
   if (t.kind == Asn1TypeKind.choice) {
     for (final c in t.components) {
+      // 1988 syntax: an alternative without a name. One per type can be told apart (its name is
+      // ""): it takes the name of its type.
+      var baseName = c.name;
       if (c.name.isEmpty) {
-        skipped++;
-        continue;
+        if (unnamedSeen) {
+          skipped++;
+          continue;
+        }
+        unnamedSeen = true;
+        baseName = c.type.referenceName ?? 'value';
       }
-      members.add(_Member(c.name, _uniqueName(_lowerName(c.name), used), c.type));
+      members.add(_Member(c.name, _uniqueName(_lowerName(baseName), used), c.type));
     }
     return (members: members, skipped: skipped);
   }
-  var unnamedSeen = false;
   for (final c in t.components) {
     // 1988 syntax: a component without a name. One per type can be told apart (its name is ""):
     // it takes the name of its type.
@@ -358,10 +374,25 @@ final class _Entry {
   final String name;
 }
 
+/// True if the code unit at a position is half of a pair without the other half.
+bool _isLoneHalf(String text, int index) {
+  final c = text.codeUnitAt(index);
+  if (c >= 0xd800 && c <= 0xdbff) {
+    final next = index + 1 < text.length ? text.codeUnitAt(index + 1) : 0;
+    return next < 0xdc00 || next > 0xdfff;
+  }
+  if (c >= 0xdc00 && c <= 0xdfff) {
+    final before = index > 0 ? text.codeUnitAt(index - 1) : 0;
+    return before < 0xd800 || before > 0xdbff;
+  }
+  return false;
+}
+
 /// A Dart string literal of a text.
 String _quoted(String text) {
   final out = StringBuffer("'");
-  for (final c in text.codeUnits) {
+  for (var i = 0; i < text.length; i++) {
+    final c = text.codeUnitAt(i);
     switch (c) {
       case 0x27:
         out.write(r"\'");
@@ -376,8 +407,11 @@ String _quoted(String text) {
       case 0x09:
         out.write(r'\t');
       default:
-        if (c < 0x20) {
+        if (c < 0x20 || c == 0x7f) {
           out.write('\\x${c.toRadixString(16).padLeft(2, '0')}');
+        } else if (_isLoneHalf(text, i)) {
+          // Half of a pair alone can't be written in a file.
+          out.write('\\u${c.toRadixString(16).padLeft(4, '0')}');
         } else {
           out.writeCharCode(c);
         }
@@ -385,6 +419,38 @@ String _quoted(String text) {
   }
   out.write("'");
   return out.toString();
+}
+
+/// True if a text can be between the quotes of a raw string of several lines as it is.
+bool _isRawText(String text) {
+  if (text.contains("'''") || text.endsWith("'")) {
+    return false;
+  }
+  for (var i = 0; i < text.length; i++) {
+    final c = text.codeUnitAt(i);
+    if (c < 0x20 && c != 0x0a && c != 0x09 || c == 0x7f || _isLoneHalf(text, i)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// The Dart string literal of the text of a module: nothing is changed, or the modules read from
+/// the literal could be others. A text that can't be in a raw string is written a line at a
+/// time, with escapes.
+String _moduleLiteral(String literal) {
+  if (_isRawText(literal)) {
+    return "r'''\n$literal'''";
+  }
+  final lines = <String>[];
+  var start = 0;
+  while (start < literal.length) {
+    final at = literal.indexOf('\n', start);
+    final end = at < 0 ? literal.length : at + 1;
+    lines.add(_quoted(literal.substring(start, end)));
+    start = end;
+  }
+  return lines.isEmpty ? "''" : lines.join('\n      ');
 }
 
 /// A comment of one line: white space made one space, long texts cut.
@@ -432,7 +498,6 @@ void _checkListsOfThemselves(Asn1Schema schema) {
 }
 
 final class _Generator {
-
   _Generator(this.schema, this.options);
 
   final Asn1Schema schema;
@@ -546,8 +611,7 @@ final class _Generator {
       ..write('final Asn1Schema schema = Asn1Schema.parse(_asn1Modules);\n\n')
       ..write('const _asn1Modules = <String>[\n');
     for (final text in texts) {
-      final literal = text.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
-      code.write("  r'''\n${literal.replaceAll("'''", "''' \"'''\" r'''")}''',\n");
+      code.write('  ${_moduleLiteral(text)},\n');
     }
     code.write('];\n');
     return code.toString();
@@ -962,7 +1026,8 @@ final class _Generator {
     final name = entry.name;
     final (:members, :skipped) = _membersOf(type);
     if (skipped > 0) {
-      warnings.add('$declaring: an alternative without a name is not generated.');
+      warnings.add('$declaring: only one alternative without a name per type is supported: '
+          'the others are not generated.');
     }
     final cases = StringBuffer();
     final classes = StringBuffer();
@@ -970,7 +1035,11 @@ final class _Generator {
       final className = take('$name${_dartName(m.key)}');
       final context = '${className}Value';
       final asn1Name = _quoted(m.name);
-      classes.write(_docComment('The alternative ${m.name} of [$name].', ''));
+      classes.write(_docComment(
+          m.name.isEmpty
+              ? 'The alternative without a name of [$name].'
+              : 'The alternative ${m.name} of [$name].',
+          ''));
       if (shape(m.type).kind == _ShapeKind.asn1Null) {
         cases.write('      case $asn1Name:\n        return $className();\n');
         classes

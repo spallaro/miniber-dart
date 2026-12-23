@@ -74,7 +74,8 @@ abstract interface class VectorSources {
               for (final p in parts.skip(4))
                 if (p.isNotEmpty) int.parse(p, radix: 16)
             ]);
-      _decodeCase(schema, _options(parts[2]), parts[3], data, parts[1] != 'file', actual);
+      _decodeCase(schema, _options(parts[2]), _limit(parts[2], 'depth=', defaultMaxDepth),
+          _limit(parts[2], 'nodes=', noNodeLimit), parts[3], data, parts[1] != 'file', actual);
       expected.addAll(body());
     } else if (line.startsWith('> json ') || line.startsWith('> xml ')) {
       cases++;
@@ -107,15 +108,16 @@ Asn1Schema? _schemaCase(List<String> Function() texts, List<String> output) {
   return schema;
 }
 
-void _decodeCase(Asn1Schema? schema, DecodeOptions options, String typeName, Uint8List data,
-    bool indented, List<String> output) {
+void _decodeCase(Asn1Schema? schema, DecodeOptions options, int maxDepth, int maxNodes,
+    String typeName, Uint8List data, bool indented, List<String> output) {
   if (schema == null) {
     output.add('error: no schema');
     return;
   }
   final Asn1Element element;
   try {
-    element = schema.decode(data, typeName, options: options);
+    element =
+        schema.decode(data, typeName, options: options, maxDepth: maxDepth, maxNodes: maxNodes);
   } on Asn1ParseException catch (ex) {
     output.add('error: ${ex.message}');
     return;
@@ -180,6 +182,11 @@ void _textForms(Asn1Schema schema, Asn1Element element, bool indented, List<Stri
       }
     } on ArgumentError {
       output.add('$name: error');
+      continue;
+    } on Asn1ParseException catch (ex) {
+      // Data that is read and can't be written. A character that XML can't hold is found by the
+      // writer of each language, with its own words.
+      output.add(ex.cause is ArgumentError ? '$name: error' : '$name: error: ${ex.message}');
       continue;
     }
     try {
@@ -363,6 +370,16 @@ DecodeOptions _options(String text) {
     }
   }
   return result;
+}
+
+// "depth=3", "nodes=100" among the options: the limits of the call.
+int _limit(String options, String name, int without) {
+  for (final part in options.split('+')) {
+    if (part.startsWith(name)) {
+      return int.parse(part.substring(name.length));
+    }
+  }
+  return without;
 }
 
 String _hex(Uint8List bytes) =>

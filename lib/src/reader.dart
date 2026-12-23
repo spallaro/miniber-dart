@@ -30,8 +30,19 @@ Nodes decode(
 }) =>
     _readNodes(data, 0, data.length, 0, options, maxDepth, maxNodes);
 
+/// The data is beyond a limit of the call (nesting depth, number of nodes): not something to take
+/// as contents that are not nodes.
+final class _LimitExceeded extends Asn1ParseException {
+  _LimitExceeded(super.message, {super.cause});
+}
+
+/// The nodes in a range of the data. For the contents of a node already read, whose limits are
+/// those of the whole: [depth] is the nesting level of the nodes read, one more than the node
+/// they are in, and [counter] holds the number of nodes read so far, and then with those read
+/// here.
 Nodes _readNodes(Uint8List data, int start, int count, int baseOffset, DecodeOptions options,
-    int maxDepth, int maxNodes) {
+    int maxDepth, int maxNodes,
+    [int depth = 1, List<int>? counter]) {
   if (maxDepth < 1) {
     throw RangeError.value(maxDepth, 'maxDepth', 'Maximum depth must be at least 1.');
   }
@@ -51,6 +62,9 @@ Nodes _readNodes(Uint8List data, int start, int count, int baseOffset, DecodeOpt
     source = data.sublist(start, start + count);
     from = 0;
   }
+  if (depth > maxDepth) {
+    throw _LimitExceeded('Maximum nesting depth ($maxDepth) exceeded (offset $baseOffset).');
+  }
   // Positions are indexes of the array; offsets are counted from the start of the range.
   final reader = _Reader(
     source,
@@ -62,7 +76,13 @@ Nodes _readNodes(Uint8List data, int start, int count, int baseOffset, DecodeOpt
     maxNodes,
   );
   reader.pos = from;
-  reader.readAll(from + count, 1, nodes._items);
+  if (counter != null) {
+    reader.nodeCount = counter[0];
+  }
+  reader.readAll(from + count, depth, nodes._items);
+  if (counter != null) {
+    counter[0] = reader.nodeCount;
+  }
   return nodes;
 }
 
@@ -111,6 +131,10 @@ final class _Reader {
   int nodeCount = 0;
   int pos = 0;
 
+  // With DecodeOptions.noData: the indefinite lengths met, whose end-of-contents octets are to
+  // come.
+  int openIndefinite = 0;
+
   _LazyLevel levelAt(int depth) {
     while (levels.length < depth) {
       levels.add(_LazyLevel(this, levels.length + 1));
@@ -126,7 +150,7 @@ final class _Reader {
 
   Node readNode(int end, int depth) {
     if (nodeCount >= maxNodes) {
-      throw Asn1ParseException(
+      throw _LimitExceeded(
           'Maximum number of nodes ($maxNodes) exceeded (offset ${baseOffset + pos}).');
     }
     nodeCount++;
@@ -146,11 +170,18 @@ final class _Reader {
       // Source data contains only tags and lengths: nothing to skip.
       node._setContents(noBytes());
       node._noData = true;
+      if (rules != null) {
+        // What identifier and length octets say by themselves.
+        if (node._indefiniteLength && !node.isConstructed) {
+          throw Asn1ParseException(
+              'Indefinite length is not allowed for a primitive encoding (offset ${node._offset}).');
+        }
+        _checkWithoutContents(node, rules, this);
+      }
       return node;
     }
     if (node.isConstructed && depth >= maxDepth && (node._indefiniteLength || node._length > 0)) {
-      throw Asn1ParseException(
-          'Maximum nesting depth ($maxDepth) exceeded (offset ${node._offset}).');
+      throw _LimitExceeded('Maximum nesting depth ($maxDepth) exceeded (offset ${node._offset}).');
     }
     if (node._indefiniteLength) {
       // 8.1.3.2 a): indefinite form only for constructed encodings.

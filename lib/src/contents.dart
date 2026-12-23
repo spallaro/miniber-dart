@@ -26,15 +26,28 @@ BigInt _twosComplement(Uint8List c, int start) {
       value = (value << 8) | BigInt.from(c[i]);
     }
   } else {
-    // A shift for every octet takes a time that grows with the square of the length: a long
-    // value is read from its hexadecimal digits, all at once.
-    final digits = StringBuffer();
-    for (var i = start; i < c.length; i++) {
-      digits.write(_hexOfOctet[c[i]]);
-    }
-    value = BigInt.parse(digits.toString(), radix: 16);
+    value = _unsigned(c, start, c.length);
   }
   return (c[start] & 0x80) != 0 ? value - (BigInt.one << (8 * (c.length - start))) : value;
+}
+
+// The octets read at once from their hexadecimal digits: more are read in two halves.
+const int _octetsAtOnce = 2048;
+
+/// The number the octets from [from] to [to] are, without a sign. A shift for every octet takes
+/// a time that grows with the square of the length: a long value is read from its hexadecimal
+/// digits, a part at a time (the digits of a value of megabytes, all at once, are more than
+/// BigInt.parse takes), and the parts are put together two by two.
+BigInt _unsigned(Uint8List c, int from, int to) {
+  if (to - from <= _octetsAtOnce) {
+    final digits = StringBuffer();
+    for (var i = from; i < to; i++) {
+      digits.write(_hexOfOctet[c[i]]);
+    }
+    return BigInt.parse(digits.toString(), radix: 16);
+  }
+  final middle = from + ((to - from) >> 1);
+  return (_unsigned(c, from, middle) << (8 * (to - middle))) | _unsigned(c, middle, to);
 }
 
 // Two's complement, in the fewest octets.
@@ -81,13 +94,22 @@ BitString _bitStringSegment(Uint8List c, Node node) {
 
 final RegExp _digits = RegExp(r'^[0-9]+$');
 
+// The digits of the largest number that Node.maxOidSubidentifierOctets octets hold (2^448 - 1).
+const int _maxOidArcDigits = 135;
+
 Uint8List _oidContents(String value, bool relative) {
   final typeName = relative ? 'RELATIVE-OID' : 'OBJECT IDENTIFIER';
-  ArgumentError invalid() => ArgumentError('Invalid $typeName "$value".');
+  ArgumentError invalid() => ArgumentError('Invalid $typeName "${shortened(value)}".');
   final arcs = <BigInt>[];
   for (final part in value.split('.')) {
     if (!_digits.hasMatch(part) || (part.length > 1 && part[0] == '0')) {
       throw invalid();
+    }
+    if (part.length > _maxOidArcDigits) {
+      // Before it is read: reading a number takes a time that grows with the square of its
+      // digits.
+      throw ArgumentError.value(shortened(value), 'value',
+          '$typeName arc too large (maximum ${Node.maxOidSubidentifierOctets} octets).');
     }
     arcs.add(BigInt.parse(part));
   }
@@ -112,7 +134,7 @@ Uint8List _oidContents(String value, bool relative) {
       v >>= 7;
     } while (v > BigInt.zero);
     if (groups.length > Node.maxOidSubidentifierOctets) {
-      throw ArgumentError.value(value, 'value',
+      throw ArgumentError.value(shortened(value), 'value',
           '$typeName arc too large (maximum ${Node.maxOidSubidentifierOctets} octets).');
     }
     for (var i = groups.length - 1; i >= 0; i--) {
@@ -232,42 +254,12 @@ String _utf8(Uint8List c) {
   return text.toString();
 }
 
-// The characters .NET takes for white space among the first 256.
-bool _isWhiteSpace(int ch) => (ch >= 0x09 && ch <= 0x0d) || ch == 0x20 || ch == 0x85 || ch == 0xa0;
-
-String _trimWhiteSpace(String text) {
-  var start = 0;
-  var end = text.length;
-  while (start < end && _isWhiteSpace(text.codeUnitAt(start))) {
-    start++;
-  }
-  while (end > start && _isWhiteSpace(text.codeUnitAt(end - 1))) {
-    end--;
-  }
-  return text.substring(start, end);
-}
-
-// A decimal number: a sign, digits with a point somewhere, an exponent. Null if the text is
-// not one.
+// A decimal number of ISO 6093 (NR1, NR2, NR3), with "." as the decimal mark: a sign, digits
+// with a point somewhere, an exponent. Null if the text is not one: nothing else is a number
+// here, not the names of the infinities.
 double? _parseDecimal(String text) {
   final decimal = _decimalOf(text);
-  if (decimal != null) {
-    return double.parse(decimal);
-  }
-  // The names .NET takes for the values that are not numbers.
-  switch (text.toLowerCase()) {
-    case 'infinity':
-    case '+infinity':
-      return double.infinity;
-    case '-infinity':
-      return double.negativeInfinity;
-    case 'nan':
-    case '+nan':
-    case '-nan':
-      return double.nan;
-    default:
-      return null;
-  }
+  return decimal == null ? null : double.parse(decimal);
 }
 
 // The text as a sign, digits, a point, digits and an exponent, when it is a sign, digits with a

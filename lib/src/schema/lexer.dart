@@ -31,7 +31,9 @@ enum _TokenKind {
 final RegExp _letterPattern = RegExp(r'^\p{L}$', unicode: true);
 final RegExp _upperPattern = RegExp(r'^\p{Lu}$', unicode: true);
 final RegExp _lowerPattern = RegExp(r'^\p{Ll}$', unicode: true);
-final RegExp _digitPattern = RegExp(r'^\p{Nd}$', unicode: true);
+
+/// The digits a number can have in a module.
+const _maxNumberDigits = 4096;
 
 /// The character at a position, or null past the end.
 String? _charAt(String text, int index) => index >= 0 && index < text.length ? text[index] : null;
@@ -54,7 +56,9 @@ bool _isUpper(String? ch) => _matches(_upperPattern, ch);
 
 bool _isLower(String? ch) => _matches(_lowerPattern, ch);
 
-bool _isDigit(String? ch) => _matches(_digitPattern, ch);
+// The digits of ASN.1 are 0 to 9 (X.680 12.8): not the digits of other scripts.
+bool _isDigit(String? ch) =>
+    ch != null && ch.length == 1 && ch.codeUnitAt(0) >= 0x30 && ch.codeUnitAt(0) <= 0x39;
 
 bool _isLetterOrDigit(String? ch) => _isLetter(ch) || _isDigit(ch);
 
@@ -199,6 +203,11 @@ List<_Token> _tokenize(String text) {
       final start = pos;
       while (pos < text.length && _isDigit(text[pos])) {
         pos++;
+      }
+      if (pos - start > _maxNumberDigits) {
+        // Reading a number takes a time that grows with the square of its digits.
+        throw error('A number of more than $_maxNumberDigits digits is not supported.', tokenLine,
+            tokenColumn);
       }
       add(_TokenKind.number, text.substring(start, pos));
       continue;

@@ -9,7 +9,8 @@ part of '../schema.dart';
 // ---------------------------------------------------------------
 // A reader of XML: elements and text. No DTD, no entities but the five of XML and the character
 // references: the text is not trusted. Attributes, comments and processing instructions are
-// skipped.
+// skipped. What a document can't have is refused as the .NET reader refuses it: an XML
+// declaration after the start of the text, "]]>" in the text of an element.
 // ---------------------------------------------------------------
 
 final class _XmlElement {
@@ -117,11 +118,38 @@ final class _XmlReader {
         _pos += 4;
         _skipTo('-->', 'comment');
       } else if (_xml.startsWith('<?', _pos)) {
-        _pos += 2;
-        _skipTo('?>', 'processing instruction');
+        _instruction();
       } else {
         return;
       }
+    }
+  }
+
+  /// A processing instruction, skipped: "<?name ...?>". The name "xml", in any case, is of the
+  /// XML declaration alone, which is read where the text starts (XML 2.6, 2.8).
+  void _instruction() {
+    final at = _pos;
+    _pos += 2;
+    final name = _name();
+    if (name.toLowerCase() == 'xml') {
+      throw _error(
+          name == 'xml' && at > 0
+              ? 'an XML declaration is allowed only at the start of the text'
+              : 'a processing instruction can\'t have the name "$name"',
+          at);
+    }
+    if (!_xml.startsWith('?>', _pos) &&
+        !(_pos < _xml.length && _isXmlSpace(_xml.codeUnitAt(_pos)))) {
+      throw _error('white space or "?>" expected');
+    }
+    _skipTo('?>', 'processing instruction');
+  }
+
+  /// The XML declaration, skipped: "<?xml", white space and the rest, where the text starts.
+  void _declaration() {
+    if (_xml.startsWith('<?xml') && _isXmlSpace(_unit(5))) {
+      _pos = 5;
+      _skipTo('?>', 'XML declaration');
     }
   }
 
@@ -137,6 +165,7 @@ final class _XmlReader {
   }
 
   _XmlElement parse() {
+    _declaration();
     _misc();
     if (_xml.startsWith('<!DOCTYPE', _pos)) {
       throw _error('a DTD is not allowed');
@@ -145,6 +174,7 @@ final class _XmlReader {
       throw _error('an element expected');
     }
     _XmlElement? root;
+    var elements = 0;
     final open = <({_XmlElement element, String qualified})>[];
     final text = StringBuffer();
     void flush() {
@@ -168,6 +198,9 @@ final class _XmlReader {
           _pos += _unit(_pos + 1) == 0x0a ? 2 : 1;
         } else if (c < 0x20 && c != 0x09 && c != 0x0a || c == 0xfffe || c == 0xffff) {
           throw _error('character not allowed');
+        } else if (c == 0x5d && _xml.startsWith(']]>', _pos)) {
+          // XML 2.4: the end of a CDATA section can't be in the text.
+          throw _error('"]]>" is not allowed in the text');
         } else {
           text.writeCharCode(c);
           _pos++;
@@ -181,8 +214,7 @@ final class _XmlReader {
         _pos += 9;
         text.write(_skipTo(']]>', 'CDATA section').replaceAll('\r\n', '\n').replaceAll('\r', '\n'));
       } else if (_xml.startsWith('<?', _pos)) {
-        _pos += 2;
-        _skipTo('?>', 'processing instruction');
+        _instruction();
       } else if (_xml.startsWith('</', _pos)) {
         final at = _pos;
         _pos += 2;
@@ -202,6 +234,15 @@ final class _XmlReader {
       } else {
         _pos++;
         final (line, position) = _where(_pos);
+        // The limits, before anything more is built from the text. The values nest for 64
+        // levels (the check is where they are read, and says where); the last can hold an empty
+        // element, as <true/>. Nothing is read beyond.
+        if (open.length > _maxTextDepth) {
+          throw _error('more than $_maxTextDepth levels of nesting');
+        }
+        if (++elements > _maxTextValues) {
+          throw _error('more than $_maxTextValues elements');
+        }
         final qualified = _name();
         final element =
             _XmlElement(qualified.substring(qualified.lastIndexOf(':') + 1), line, position);
@@ -403,7 +444,7 @@ String _xmlText(String text) {
         out.write('&#13;');
       default:
         if (code < 0x20 && code != 0x09 && code != 0x0a || code == 0xfffe || code == 0xffff) {
-          throw ArgumentError(
+          throw _NotWritable(
               "Character U+${code.toRadixString(16).toUpperCase().padLeft(4, '0')} can't be "
               'written in XML.');
         }
@@ -466,7 +507,7 @@ String _writeXmlElement(String name, Asn1Element e, bool indented, int level) {
       // A named number or an item, as an empty element (X.680 19.9); any other value as a
       // number.
       final named = e.namedValue;
-      return (named != null ? '<$named/>' : e.integer.toString(), false);
+      return (named != null ? '<$named/>' : _integerText(e), false);
     case Asn1TypeKind.asn1Null:
       return ('', false);
     case Asn1TypeKind.real:
@@ -563,26 +604,41 @@ _XmlElement? _onlyChild(_XmlElement element, String path) {
 }
 
 Uint8List _xmlHex(_XmlElement element, String path) {
+  // The digits, without the white space among them: in one pass over the text.
   final text = _xmlTextOf(element, path, 'hexadecimal digits');
-  final hex = StringBuffer();
+  final bytes = Uint8List(text.length ~/ 2);
+  var digits = 0;
+  var high = 0;
+  var valid = true;
   for (var i = 0; i < text.length; i++) {
-    if (!_isWhiteSpace(text[i])) {
-      hex.write(text[i]);
+    final c = text.codeUnitAt(i);
+    if (c <= 0x20 || c >= 0x80) {
+      if (_isWhiteSpace(text[i])) {
+        continue;
+      }
     }
+    final digit = c >= 0x30 && c <= 0x39
+        ? c - 0x30
+        : c >= 0x41 && c <= 0x46
+            ? c - 0x41 + 10
+            : c >= 0x61 && c <= 0x66
+                ? c - 0x61 + 10
+                : -1;
+    valid = valid && digit >= 0;
+    if (digits.isEven) {
+      high = digit;
+    } else {
+      bytes[digits >> 1] = (high << 4) | (digit & 0xf);
+    }
+    digits++;
   }
-  final digits = hex.toString();
-  if (digits.length.isOdd) {
+  if (digits.isOdd) {
     throw _xmlError(element, path, 'an even number of hexadecimal digits expected');
   }
-  final bytes = Uint8List(digits.length ~/ 2);
-  for (var i = 0; i < bytes.length; i++) {
-    final octet = _tryNumber(digits, i * 2, 2, 16);
-    if (octet == null) {
-      throw _xmlError(element, path, 'hexadecimal digits expected');
-    }
-    bytes[i] = octet;
+  if (!valid) {
+    throw _xmlError(element, path, 'hexadecimal digits expected');
   }
-  return bytes;
+  return digits >> 1 == bytes.length ? bytes : bytes.sublist(0, digits >> 1);
 }
 
 int _digitsFrom(String text, int start) {
@@ -594,10 +650,10 @@ int _digitsFrom(String text, int start) {
 }
 
 BigInt _xmlInteger(_XmlElement element, String text, String path) {
-  // At most 4096 digits: parsing is not linear.
+  // At most 4096 characters: parsing is not linear.
   final start = text.startsWith('-') || text.startsWith('+') ? 1 : 0;
   if (text.isEmpty ||
-      text.length > 4096 ||
+      text.length > _maxIntegerText ||
       start == text.length ||
       _digitsFrom(text, start) != text.length) {
     throw _xmlError(element, path, 'an integer expected');
@@ -869,8 +925,8 @@ final class _XmlToValues {
 // What Asn1Schema offers.
 // ---------------------------------------------------------------
 
-String _toXml(Asn1Element element, bool indented) =>
-    _writeXmlElement(_xmlNameOf(element.type), element, indented, 0);
+String _toXml(Asn1Element element, bool indented, bool decoded) =>
+    _writeText(decoded, () => _writeXmlElement(_xmlNameOf(element.type), element, indented, 0));
 
 Asn1Element _fromXml(Asn1Schema schema, String xml, Object type, DecodeOptions options) {
   final resolved = _typeOf(schema, type);

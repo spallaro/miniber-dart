@@ -44,6 +44,15 @@ final class _SchemaDecoder {
 
   int _containedDepth = 0;
 
+  // The limits of the call, and the nodes read so far: they hold for the nodes read from the
+  // contents of a string as well.
+  int _maxDepth = defaultMaxDepth;
+  int _maxNodes = noNodeLimit;
+  List<int> _counter = [0];
+
+  // The nesting level of the node given to decode: 1 for the outermost.
+  int _depth = 1;
+
   // The SEQUENCE and SET values being decoded, the innermost last, each with the components
   // decoded so far.
   final List<_DecodeFrame> _frames = [];
@@ -92,14 +101,23 @@ final class _SchemaDecoder {
           : _strict == EncodingRules.cer
               ? DecodeOptions.requireCer
               : DecodeOptions.none;
-      final nodes = tree.decode(contents, options: options);
+      // The nodes in the contents are one level inside the string, and count with the others.
+      final nodes =
+          readContents(contents, 0, options, _maxDepth, _maxNodes, element._depth + 1, _counter);
       if (nodes.length != 1) {
         throw _decodeError(
             path, 'the contents must be one value of $type, found ${nodes.length}', node);
       }
+      _depth = element._depth + 1;
       element._definedValue = decode(type, nodes[0], element.name, path);
     } on Asn1ParseException catch (ex) {
-      if (!_checkConstraints) {
+      if (isLimitExceeded(ex)) {
+        // Beyond the limits of the call: an error of the data in every mode.
+        if (ex.message.startsWith(path)) {
+          rethrow;
+        }
+        throw limitExceeded('$path: ${ex.message}', ex);
+      } else if (!_checkConstraints) {
         element._definedValue = null;
       } else if (ex.message.startsWith(path)) {
         rethrow;
@@ -182,9 +200,10 @@ final class _SchemaDecoder {
       return;
     }
     try {
+      _depth = element._depth;
       element._definedValue = decode(type, value, element.name, path);
-    } on Asn1ParseException {
-      if (_checkConstraints) {
+    } on Asn1ParseException catch (ex) {
+      if (_checkConstraints || isLimitExceeded(ex)) {
         rethrow;
       }
       element._definedValue = null;
@@ -195,6 +214,7 @@ final class _SchemaDecoder {
     // Tags of the position and of the references behind it, outermost first.
     Asn1Type? t = position;
     var n = node;
+    var level = _depth; // of n: one more at every explicit tag
     var matched = false; // the outermost tag of the next level was replaced by an implicit tag
     List<Asn1Type>? ranges; // value ranges written at the position or at a reference behind it
     List<Asn1Type>? constrained; // the same, for DecodeOptions.checkConstraints
@@ -223,6 +243,7 @@ final class _SchemaDecoder {
             throw _decodeError(path, 'the explicit tag $tag must hold exactly one value', n);
           }
           n = n.nodes![0];
+          level++;
           matched = false;
         } else {
           matched = true;
@@ -235,7 +256,7 @@ final class _SchemaDecoder {
       }
     }
     final definition = found;
-    final element = Asn1Element._(name, position, definition, node);
+    final element = Asn1Element._(name, position, definition, node).._depth = level;
     if (definition.kind == Asn1TypeKind.choice) {
       _decodeChoice(element, definition, n, path);
       _checkAgainstConstraints(constrained, element, path, n);
@@ -345,6 +366,7 @@ final class _SchemaDecoder {
   void _decodeChoice(Asn1Element element, Asn1Type t, Node n, String path) {
     for (final c in t.components) {
       if (_canStart(c.type, n)) {
+        _depth = element._depth; // the alternative is the same node
         element
           .._choice = c.name
           .._chosen = decode(c.type, n, c.name, '$path.${c.name}');
@@ -385,6 +407,7 @@ final class _SchemaDecoder {
         unknown.add(children[i++]);
       }
       if (i < children.length && _canStart(c.type, children[i])) {
+        _depth = element._depth + 1;
         final field = decode(c.type, children[i], c.name, '$path.${c.name}');
         _checkNotDefault(c, field, path, children[i]);
         fields.add(field);
@@ -440,6 +463,7 @@ final class _SchemaDecoder {
         unknown.add(child);
         continue;
       }
+      _depth = element._depth + 1;
       final field = decode(c.type, child, c.name, '$path.${c.name}');
       _checkNotDefault(c, field, path, child);
       found[c] = field;
@@ -483,6 +507,7 @@ final class _SchemaDecoder {
     final itemName = t.elementName ?? t.elementType?.name ?? t.elementType?.referenceName ?? 'item';
     final items = <Asn1Element>[];
     for (var i = 0; i < children.length; i++) {
+      _depth = element._depth + 1;
       items.add(decode(t.elementType!, children[i], itemName, '$path[$i]'));
     }
     // X.690 11.6: DER and CER put SET OF components in the order of their encodings.
@@ -511,10 +536,9 @@ final class _SchemaDecoder {
       return;
     }
     final definition = c.type.resolve();
-    final sameAs = _isStructuredDefault(definition) ? _defaultNodeOf(c) : null;
-    if (_sameValue(
-            _defaultValueOf(definition, written).value, field._value, _hasNamedBits(c.type)) ||
-        (sameAs != null && _sameEncoding(sameAs, node))) {
+    final value = field._value;
+    if (_sameValue(_defaultValueOf(definition, written).value, value, _hasNamedBits(c.type)) ||
+        _isTheDefault(c, node, value is Asn1Time ? value : null)) {
       throw _decodeError(
           '$path.${c.name}',
           'Not valid ${_rulesName(strict)}: a value equal to the DEFAULT must not be encoded '
@@ -548,6 +572,7 @@ final class _SchemaDecoder {
       }
       final type = table[key];
       if (type != null) {
+        _depth = field._depth;
         field._definedValue = decode(type, value, field.name, '$path.${field.name}');
       }
     }

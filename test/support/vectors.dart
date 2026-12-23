@@ -490,6 +490,24 @@ Outcome compareDecoding(List<String> lines) =>
 /// The nodes to build: the same results as the .NET library.
 Outcome compareBuilding(List<String> lines) => _compare(lines, '> build ', buildCase);
 
+/// Data decoded without the contents and with the strict rules: the same results as the .NET
+/// library.
+Outcome compareHeaders(List<String> lines) => _compare(lines, '> headers ', (text, output) {
+      final data = hex(text.split(' '));
+      output
+        ..add('noData.der: ${strict(data, DecodeOptions.noData | DecodeOptions.requireDer)}')
+        ..add('noData.cer: ${strict(data, DecodeOptions.noData | DecodeOptions.requireCer)}');
+    });
+
+/// The contents of a value read as nodes, with the limits given ("depth nodes data"): the same
+/// results as the .NET library.
+Outcome compareContents(List<String> lines) => _compare(lines, '> contents ', (text, output) {
+      final parts = text.split(' ');
+      final inner = decode(hex(parts.sublist(2)))[0]
+          .tryParseSubNodes(DecodeOptions.none, int.parse(parts[0]), int.parse(parts[1]));
+      output.add('contents: ${inner == null ? 'no' : inner.length}');
+    });
+
 /// With DecodeOptions.lazy the nodes are read when they are asked for: once they are all read,
 /// they are the nodes of decoding without the option, and data that is not valid is refused
 /// with the same errors. The count is of the cases where another error is found first.

@@ -79,6 +79,13 @@ _Answer _testConstraintsOf(Asn1Schema schema, Asn1Type type, Object? value, _Con
   if (context.depth > 50) {
     return _Answer.unknown; // types that contain each other
   }
+  // The same type can be included many times over, by the types that include it: the answer for
+  // a value is found once in a test. One that is being found is not known yet.
+  final known = context.known(type, value);
+  if (known != null) {
+    return known;
+  }
+  context.remember(type, value, _Answer.unknown);
   context.depth++;
   var result = _Answer.yes;
   Asn1Type? t = type;
@@ -86,8 +93,8 @@ _Answer _testConstraintsOf(Asn1Schema schema, Asn1Type type, Object? value, _Con
     if (t.constraint != null) {
       final answer = _constraintOf(schema, t).test(value, false, context);
       if (answer == _Answer.no) {
-        context.depth--;
-        return answer;
+        result = answer;
+        break;
       }
       if (answer == _Answer.unknown) {
         result = answer;
@@ -96,7 +103,34 @@ _Answer _testConstraintsOf(Asn1Schema schema, Asn1Type type, Object? value, _Con
     t = t.kind == Asn1TypeKind.reference ? t.target : null;
   }
   context.depth--;
+  context.remember(type, value, result);
   return result;
+}
+
+/// A constraint that includes the type it is written for, as in D ::= INTEGER (D), says nothing
+/// about its values: an error when the modules are read. The type can be named in the constraint
+/// by another name too (D ::= INTEGER (E) with E ::= D). Two types that include each other, each
+/// in its own constraint, are not an error: their constraints are not decided.
+void _checkContainedSubtypes(Asn1Schema schema, List<Asn1Type> types) {
+  final included = <_Contained>[];
+  for (final type in types) {
+    included.clear();
+    _addContained(_constraintOf(schema, type), included);
+    for (final contained in included) {
+      // Through the references, to the type the name stands for.
+      var named = _findTypeFrom(schema, contained._typeName, contained._module);
+      for (var guard = 0; named != null && guard < 1000; guard++) {
+        if (identical(named, type)) {
+          throw Asn1SchemaException(
+              'The constraint ${shortened(type.constraint!)} includes the type it is written for.',
+              type.module.name,
+              type.line,
+              type.column);
+        }
+        named = named.kind == Asn1TypeKind.reference ? named.target : null;
+      }
+    }
+  }
 }
 
 // ---------------------------------------------------------------
@@ -298,20 +332,29 @@ enum _TableShape {
 int _tagKey(Tag tag) => tag.number * 4 + tag.tagClass.index;
 
 /// Tags a value of the type can start with; null means any tag (ANY, open types, unresolved).
-Set<int>? _firstTags(Asn1Type? type, [int depth = 0]) {
-  if (type == null || depth > 100) {
+Set<int>? _firstTags(Asn1Type? start, int depth) {
+  // Through the references, to the type that has a tag or says what it is.
+  var type = start;
+  for (var guard = 0;
+      type != null && type.tag == null && type.kind == Asn1TypeKind.reference;
+      guard++) {
+    if (guard > 1000) {
+      return null;
+    }
+    type = type.target;
+  }
+  if (type == null || depth > 200) {
     return null;
   }
   if (type.tag != null) {
     return {_tagKey(type.tag!)};
   }
   switch (type.kind) {
-    case Asn1TypeKind.reference:
-      return _firstTags(type.target, depth + 1);
     case Asn1TypeKind.choice:
       final all = <int>{};
       for (final c in type.components) {
-        final tags = _firstTags(c.type, depth + 1);
+        // Found once for each type: an alternative can be the type of many others.
+        final tags = _cachedFirstTags(c.type, depth + 1);
         if (tags == null) {
           return null;
         }
@@ -329,12 +372,17 @@ const _anyTag = _Sentinel('any tag');
 
 /// [_firstTags], computed once per type: decoding asks it for every component of every value.
 bool _canStart(Asn1Type type, Node node) {
+  final tags = _cachedFirstTags(type, 0);
+  return tags == null || tags.contains(_tagKey(node.tag));
+}
+
+Set<int>? _cachedFirstTags(Asn1Type type, int depth) {
   var cached = type._firstTagsCache;
   if (cached == null) {
-    cached = _firstTags(type) ?? _anyTag;
+    cached = _firstTags(type, depth) ?? _anyTag;
     type._firstTagsCache = cached;
   }
-  return cached == _anyTag || (cached as Set<int>).contains(_tagKey(node.tag));
+  return cached == _anyTag ? null : cached as Set<int>;
 }
 
 /// The node of the DEFAULT of a component whose type is one of [_isStructuredDefault] (null if
@@ -358,6 +406,48 @@ Node? _defaultNodeOf(Asn1Component c) {
 
 bool _sameEncoding(Node a, Node b) =>
     sameBytes(encode([a], EncodingRules.der), encode([b], EncodingRules.der));
+
+/// The DEFAULT of a UTCTime or GeneralizedTime component, as the time it is: the same time can
+/// be written in more than one way. Null for the other types, and for a text that is not a time.
+Asn1Time? _defaultTimeOf(Asn1Component c) {
+  final definition = c.type.resolve();
+  final value = c.defaultValue;
+  if (definition == null ||
+      definition.kind != Asn1TypeKind.time ||
+      value == null ||
+      value.kind != Asn1ValueKind.string) {
+    return null;
+  }
+  return _timeOf(definition, value.text);
+}
+
+Asn1Time? _timeOf(Asn1Type definition, String text) {
+  final universal = definition.universalType;
+  if (universal != UniversalTypes.utcTime && universal != UniversalTypes.generalizedTime) {
+    return null;
+  }
+  try {
+    final node = Node.primitive(
+        Tag.universal(universal!), Node.string(UniversalTypes.visibleString, text).contents!);
+    return universal == UniversalTypes.utcTime ? node.readUtcTime() : node.readGeneralizedTime();
+  } on ArgumentError {
+    return null;
+  } on Asn1ParseException {
+    return null;
+  }
+}
+
+/// X.690 11.5: true if a value is the DEFAULT of its component, whatever the type: the two are
+/// written in the same way, or are the same time. [node] is the value, with its tags; [time] is
+/// the value, if it is a time.
+bool _isTheDefault(Asn1Component c, Node node, Asn1Time? time) {
+  final sameAs = _defaultNodeOf(c);
+  if (sameAs != null && _sameEncoding(sameAs, node)) {
+    return true;
+  }
+  final written = time == null ? null : _defaultTimeOf(c);
+  return written != null && written == time;
+}
 
 const _notAValue = _Sentinel('not a value');
 
@@ -429,11 +519,22 @@ Object? _defaultInput(Asn1Type position, Asn1Value value, int depth) {
       }
       final chosen = _defaultInput(alternative.type, value.elements[0], depth + 1);
       return chosen == _notAValue ? _notAValue : Asn1Choice(alternative.name, chosen);
+    case Asn1TypeKind.time when value.kind == Asn1ValueKind.string:
+      return value.text; // as written
+    case Asn1TypeKind.relativeOid when value.objectIdentifier != null:
+      return value.objectIdentifier;
+    case Asn1TypeKind.octetString
+        when value.kind == Asn1ValueKind.binaryString && value.text.length % 8 == 0:
+      return Uint8List.fromList([
+        for (var i = 0; i < value.text.length; i += 8)
+          int.parse(value.text.substring(i, i + 8), radix: 2)
+      ]);
     default:
-      if (t.kind == Asn1TypeKind.objectIdentifier && value.objectIdentifier == null) {
+      if ((t.kind == Asn1TypeKind.objectIdentifier || t.kind == Asn1TypeKind.relativeOid) &&
+          value.objectIdentifier == null) {
         // Inside another value: the numbers alone.
         return value.kind == Asn1ValueKind.braces &&
-                value.elements.length >= 2 &&
+                value.elements.length >= (t.kind == Asn1TypeKind.relativeOid ? 1 : 2) &&
                 value.elements.every((e) => e.number != null)
             ? value.elements.map((e) => e.number!.toString()).join('.')
             : _notAValue;
@@ -625,14 +726,22 @@ Asn1Element _decodeData(Asn1Schema schema, Uint8List data, Object type, DecodeOp
     int maxDepth, int maxNodes, Map<String, Asn1Type>? definedBy) {
   final resolved = _typeOf(schema, type);
   // The schema reads the nodes it needs at once: reading them later would only move the errors.
-  final nodes = decode(data,
-      options: options.without(DecodeOptions.lazy), maxDepth: maxDepth, maxNodes: maxNodes);
+  final counter = [0];
+  final nodes =
+      readContents(data, 0, options.without(DecodeOptions.lazy), maxDepth, maxNodes, 1, counter);
   if (nodes.length != 1) {
     throw Asn1ParseException(nodes.isEmpty
         ? 'No value in the data.'
         : 'The data holds ${nodes.length} values, one expected (offset ${nodes[1].offset}).');
   }
-  return _decodeNode(schema, nodes[0], resolved, options, definedBy);
+  final name = resolved.name ?? resolved.toString();
+  // The limits hold for what is read later from the contents of a string too (CONTAINING).
+  return (_SchemaDecoder(
+          schema, rulesFromOptions(options), definedBy, options.has(DecodeOptions.checkConstraints))
+        .._maxDepth = maxDepth
+        .._maxNodes = maxNodes
+        .._counter = counter)
+      .decode(resolved, nodes[0], name, name);
 }
 
 Asn1Element _decodeNode(Asn1Schema schema, Node node, Object type, DecodeOptions options,
