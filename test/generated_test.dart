@@ -604,6 +604,90 @@ void main() {
     expect(run.exitCode, 0, reason: '${run.stderr}');
     expect(_lf(run.stdout as String).trim().split('\n'), ['true', 'true', 'true', 'true']);
   }, timeout: const Timeout(Duration(minutes: 10)));
+
+  test('a line break in a quoted string of a module is kept as it is', () {
+    // The value of a string is what is between its quotes: the line break of Windows too.
+    const texts = [
+      'M DEFINITIONS ::= BEGIN\r\n'
+          'v UTF8String ::= "a\r\nb"\r\n'
+          'T ::= SEQUENCE { s UTF8String DEFAULT "c\r\n\r\nd", n NULL }\r\n'
+          'END\r\n',
+      'M DEFINITIONS ::= BEGIN v UTF8String ::= "a\r\nb" -- \'\n'
+          'T ::= SEQUENCE { s UTF8String DEFAULT "c\rd\n", n NULL } END',
+      // Without a string that has them, the line breaks are one line feed.
+      'M DEFINITIONS ::= BEGIN\r\nv UTF8String ::= "ab" -- "\r\n'
+          'T ::= SEQUENCE { s UTF8String DEFAULT "c d", n NULL }\r\nEND\r\n',
+    ];
+    final out = Directory.fromUri(_root.resolve('.dart_tool/generated_test_strings/'));
+    if (out.existsSync()) {
+      out.deleteSync(recursive: true);
+    }
+    String shown(Asn1Schema schema, List<String> modules) {
+      final value = schema.getValue('v').value.text.codeUnits;
+      final absent = schema.decode(Uint8List.fromList([0x30, 0x02, 0x05, 0x00]), 'T');
+      return '$value ${absent.field('s')!.text.codeUnits} ${modules.single.codeUnits}';
+    }
+
+    final program = StringBuffer("import 'dart:typed_data';\n\n"
+        "import 'package:miniber/miniber.dart';\n\n");
+    final expected = <String>[];
+    for (var i = 0; i < texts.length; i++) {
+      final code = generateDart([texts[i]]);
+      final folder = Directory('${out.path}t$i')..createSync(recursive: true);
+      for (final file in code.files) {
+        final more =
+            file == code.files.first ? '\nList<String> get modulesOfTest => _asn1Modules;\n' : '';
+        File('${folder.path}/${file.name}').writeAsStringSync('${file.text}$more');
+      }
+      program.write("import 't$i/schema_asn1.dart' as t$i;\n");
+      expected.add(shown(
+          Asn1Schema.parse([texts[i]]), [i == 2 ? texts[i].replaceAll('\r\n', '\n') : texts[i]]));
+    }
+    expect(expected[0], startsWith('[97, 13, 10, 98] [99, 13, 10, 13, 10, 100] '));
+    expect(expected[1], startsWith('[97, 13, 10, 98] [99, 13, 100, 10] '));
+    program
+      ..write('\nString shown(Asn1Schema schema, List<String> modules) {\n'
+          "  final value = schema.getValue('v').value.text.codeUnits;\n"
+          "  final absent = schema.decode(Uint8List.fromList([0x30, 0x02, 0x05, 0x00]), 'T');\n"
+          r"  return '$value ${absent.field('s')!.text.codeUnits} ${modules.single.codeUnits}';"
+          '\n}\n\nvoid main() {\n')
+      ..writeAll([
+        for (var i = 0; i < texts.length; i++) '  print(shown(t$i.schema, t$i.modulesOfTest));\n'
+      ])
+      ..write('}\n');
+    File('${out.path}main.dart').writeAsStringSync(program.toString());
+    final root = Directory.fromUri(_root).path;
+    final analysis =
+        Process.runSync(Platform.resolvedExecutable, ['analyze', out.path], workingDirectory: root);
+    expect(analysis.exitCode, 0, reason: '${analysis.stdout}');
+    final run = Process.runSync(Platform.resolvedExecutable, ['${out.path}main.dart'],
+        workingDirectory: root);
+    expect(run.exitCode, 0, reason: '${run.stderr}');
+    expect(_lf(run.stdout as String).trim().split('\n'), expected);
+  }, timeout: const Timeout(Duration(minutes: 5)));
+
+  test('the tool says in one line that a file is not UTF-8 text', () {
+    final out = Directory.fromUri(_root.resolve('.dart_tool/generated_test_files/'));
+    if (out.existsSync()) {
+      out.deleteSync(recursive: true);
+    }
+    final folder = Directory('${out.path}modules')..createSync(recursive: true);
+    // "é" in Latin-1, in a comment.
+    final file = File('${folder.path}/latin.asn')
+      ..writeAsBytesSync([...'M DEFINITIONS ::= BEGIN T ::= NULL END -- '.codeUnits, 0xe9, 0x0a]);
+    final root = Directory.fromUri(_root).path;
+    for (final input in [file.path, folder.path]) {
+      final result = Process.runSync(Platform.resolvedExecutable,
+          ['run', 'bin/generate.dart', input, '--out', '${out.path}code', '--no-format'],
+          workingDirectory: root);
+      expect(result.exitCode, 1, reason: '${result.stderr}');
+      final lines = _lf(result.stderr as String).trim().split('\n');
+      expect(lines, hasLength(1), reason: '${result.stderr}');
+      expect(lines.single, endsWith('latin.asn: the file is not UTF-8 text.'));
+      expect(result.stdout, isEmpty);
+      expect(Directory('${out.path}code').existsSync(), isFalse);
+    }
+  }, timeout: const Timeout(Duration(minutes: 5)));
 }
 
 // A program for the types with the names of Dart and of the library, and for the alternatives

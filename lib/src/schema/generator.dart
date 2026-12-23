@@ -54,7 +54,7 @@ GeneratedCode generateDart(Iterable<String> texts,
     {GenerateOptions options = const GenerateOptions()}) {
   // The modules are read as the generated code will read them: with one line feed for each line
   // break, whatever the file had and whatever the file of the generated code will have.
-  final list = [for (final text in texts) text.replaceAll('\r\n', '\n')];
+  final list = [for (final text in texts) _withLineFeeds(text)];
   final schema = Asn1Schema.parse(list);
   _checkListsOfThemselves(schema);
   return _Generator(schema, options).run(list);
@@ -422,6 +422,28 @@ String _quoted(String text) {
 }
 
 /// True if a text can be between the quotes of a raw string of several lines as it is.
+/// The text of a module with a line feed for each carriage return and line feed, if that is the
+/// same module: a line break inside a quoted string is of its value, and then the text is left
+/// as it is.
+String _withLineFeeds(String text) {
+  if (!text.contains('\r\n')) {
+    return text;
+  }
+  final changed = text.replaceAll('\r\n', '\n');
+  try {
+    final before = _tokenize(text);
+    final after = _tokenize(changed);
+    for (var i = 0; i < before.length; i++) {
+      if (before.length != after.length || before[i].text != after[i].text) {
+        return text;
+      }
+    }
+  } on Asn1SchemaException {
+    return text; // the error is given when the modules are read
+  }
+  return changed;
+}
+
 bool _isRawText(String text) {
   if (text.contains("'''") || text.endsWith("'")) {
     return false;

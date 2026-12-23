@@ -213,6 +213,67 @@ void main() {
         'xy');
   });
 
+  test('the XML declaration has the version 1.0, then the encoding and standalone', () {
+    const good = [
+      '<?xml version="1.0"?>',
+      "<?xml version='1.0'?>",
+      '<?xml  version = "1.0" ?>',
+      '<?xml\tversion="1.0"\n?>',
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      '<?xml version="1.0" encoding=""?>',
+      "<?xml version='1.0' encoding='no-such-encoding'?>",
+      '<?xml version="1.0" encoding="utf-16" standalone="yes"?>',
+      "<?xml version=\"1.0\" encoding='a' standalone='no' ?>",
+      '<?xml version="1.0" standalone="no"?>',
+      "<?xml version='1.0'\r\n standalone='yes'?>",
+      // Other processing instructions are not looked at.
+      '<?xml-stylesheet href="a"?>',
+      '<?pi version="9"?>',
+    ];
+    for (final declaration in good) {
+      expect(schema.fromXml('$declaration<S>a</S>', 'S').text, 'a', reason: declaration);
+    }
+    const bad = {
+      '<?xml version="1.1"?>': 'the version of XML must be 1.0 (line 1, position 15)',
+      '<?xml version="2.0"?>': 'the version of XML must be 1.0',
+      '<?xml version="1.00"?>': 'the version of XML must be 1.0',
+      '<?xml version=""?>': 'the version of XML must be 1.0',
+      '<?xml ?>': 'the XML declaration has no version',
+      '<?xml encoding="UTF-8"?>': '"version" expected in the XML declaration (line 1, position 7)',
+      '<?xml standalone="yes"?>': '"version" expected in the XML declaration',
+      '<?xml ="1.0"?>': '"version" expected in the XML declaration',
+      '<?xml version="1.0" standalone="maybe"?>': '"standalone" must be "yes" or "no"',
+      '<?xml version="1.0" standalone="YES"?>': '"standalone" must be "yes" or "no"',
+      '<?xml version="1.0" standalone="yes" encoding="a"?>':
+          '"encoding", "standalone" or "?>" expected in the XML declaration (line 1, position 38)',
+      '<?xml version="1.0" foo="bar"?>': '"encoding", "standalone" or "?>" expected',
+      '<?xml version="1.0" version="1.0"?>': '"encoding", "standalone" or "?>" expected',
+      '<?xml version="1.0" encoding="a" encoding="a"?>':
+          '"encoding", "standalone" or "?>" expected',
+      '<?xml version="1.0" standalone="no" standalone="no"?>':
+          '"encoding", "standalone" or "?>" expected',
+      '<?xml version="1.0" Encoding="a"?>': '"encoding", "standalone" or "?>" expected',
+      '<?xml version="1.0"encoding="UTF-8"?>': 'white space or "?>" expected (line 1, position 20)',
+      '<?xml version=1.0?>': 'a quoted value expected',
+      '<?xml version="1.0\'?>': 'a quoted value expected',
+      '<?xml version="1.0?>': 'a quoted value expected',
+      '<?xml version?>': '"=" expected',
+      '<?xml version="1.0" encoding?>': '"=" expected',
+      '<?xml version="1.0" garbage?>': '"encoding", "standalone" or "?>" expected',
+      '<?xml version="1.0" ?garbage?>': '"encoding", "standalone" or "?>" expected',
+      '<?xml version="1.0"': 'white space or "?>" expected',
+      '<?xml version="1.0" ': '"encoding", "standalone" or "?>" expected',
+      '<?xml version="1.0">': 'white space or "?>" expected',
+    };
+    bad.forEach((declaration, message) {
+      expect(() => schema.fromXml('$declaration<S>a</S>', 'S'),
+          throwsParseStarting('Invalid XML: $message'),
+          reason: declaration);
+    });
+    expect(() => schema.fromXml('<?xml version="1.0" ', 'S'),
+        throwsParseStarting('Invalid XML: XML declaration not closed'));
+  });
+
   test('an XML declaration is read only at the start, "]]>" is not read in the text', () {
     const bad = {
       ' <?xml version="1.0"?><S>a</S>': 'an XML declaration is allowed only at the start',
@@ -275,6 +336,35 @@ void main() {
     expect(() => schema.toXml('Order', {...order, 'customer': 'A\u0001'}), throwsArgumentError);
     // JSON has every character.
     expect(schema.elementToJson(element), r'"\u0001"');
+  });
+
+  test('half of a pair of surrogates is not text; U+FFFE, U+FFFF and U+0000 are not XML', () {
+    Matcher argument(String message) =>
+        throwsA(isA<ArgumentError>().having((e) => e.message, 'message', message));
+    // S is a UTF8String. A string decoded from data never has half a pair: the data is refused.
+    for (final value in ['a\ud800b', 'a\udc00b', '\udc00\ud800', 'a\ud800']) {
+      const message = "S: UTF8String can't hold an unpaired surrogate.";
+      expect(() => schema.toXml('S', value), argument(message));
+      expect(() => schema.toJson('S', value), argument(message));
+      expect(() => schema.encode('S', value), argument(message));
+    }
+    expect(() => schema.decode(Uint8List.fromList([0x0c, 0x03, 0xed, 0xa0, 0x80]), 'S'),
+        throwsParseWith('Invalid Utf8String contents'));
+    // A pair is a character.
+    expect(schema.toXml('S', 'a\u{1f600}b'), '<S>a\u{1f600}b</S>');
+    expect(schema.toJson('S', 'a\u{1f600}b'), '"a\u{1f600}b"');
+    expect(schema.fromXml(schema.toXml('S', '\u{1f600}'), 'S').text, '\u{1f600}');
+    const codes = {'\ufffe': 'FFFE', '\uffff': 'FFFF', '\u0000': '0000'};
+    codes.forEach((character, code) {
+      final value = 'a${character}b';
+      expect(
+          () => schema.toXml('S', value), argument("Character U+$code can't be written in XML."));
+      expect(schema.fromJson(schema.toJson('S', value), 'S').text, value);
+      final element = schema.decode(schema.encode('S', value), 'S');
+      expect(() => schema.elementToXml(element),
+          throwsParseWith("Character U+$code can't be written in XML."));
+    });
+    expect(schema.toJson('S', 'a\u0000b'), r'"a\u0000b"');
   });
 
   test('the JSON reader refuses what it should', () {

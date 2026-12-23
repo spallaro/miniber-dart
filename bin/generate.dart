@@ -26,6 +26,19 @@ Never _fail(String message) {
   exit(2);
 }
 
+/// The text of a file of modules, which is UTF-8.
+String _read(File file) {
+  try {
+    return file.readAsStringSync();
+  } on FileSystemException catch (error) {
+    final reason = error.osError?.message.trim();
+    stderr.writeln(reason == null || reason.isEmpty
+        ? '${file.path}: the file is not UTF-8 text.'
+        : "${file.path}: the file can't be read ($reason).");
+    exit(1);
+  }
+}
+
 void main(List<String> arguments) {
   final inputs = <String>[];
   String? out;
@@ -83,9 +96,9 @@ void main(List<String> arguments) {
       if (files.isEmpty) {
         _fail('$input: no .asn files.');
       }
-      texts.addAll(files.map((f) => f.readAsStringSync()));
+      texts.addAll(files.map(_read));
     } else if (File(input).existsSync()) {
-      texts.add(File(input).readAsStringSync());
+      texts.add(_read(File(input)));
     } else {
       _fail('$input: no such file or folder.');
     }

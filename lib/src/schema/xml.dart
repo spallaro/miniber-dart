@@ -145,11 +145,63 @@ final class _XmlReader {
     _skipTo('?>', 'processing instruction');
   }
 
-  /// The XML declaration, skipped: "<?xml", white space and the rest, where the text starts.
+  /// The XML declaration, where the text starts (XML 2.8): "<?xml", the version, which is 1.0,
+  /// then the encoding and "standalone" if they are there, in this order. The encoding is not
+  /// looked at: the text is already characters.
   void _declaration() {
-    if (_xml.startsWith('<?xml') && _isXmlSpace(_unit(5))) {
-      _pos = 5;
-      _skipTo('?>', 'XML declaration');
+    if (!_xml.startsWith('<?xml') || !_isXmlSpace(_unit(5))) {
+      return;
+    }
+    _pos = 5;
+    var next = 0; // the place of the last attribute read, among the three
+    const names = ['version', 'encoding', 'standalone'];
+    for (;;) {
+      final before = _pos;
+      _skipSpace();
+      if (_xml.startsWith('?>', _pos)) {
+        if (next == 0) {
+          throw _error('the XML declaration has no version');
+        }
+        _pos += 2;
+        return;
+      }
+      if (_pos >= _xml.length) {
+        throw _error('XML declaration not closed');
+      }
+      if (_pos == before) {
+        throw _error('white space or "?>" expected');
+      }
+      final at = _pos;
+      final name = _pos < _xml.length && _isNameStart(_xml.codeUnitAt(_pos)) ? _name() : '';
+      final place = names.indexOf(name) + 1;
+      if (place == 0 || place <= next || next == 0 && place != 1) {
+        throw _error(
+            next == 0
+                ? '"version" expected in the XML declaration'
+                : '"encoding", "standalone" or "?>" expected in the XML declaration',
+            at);
+      }
+      next = place;
+      _skipSpace();
+      if (_char(_pos) != '=') {
+        throw _error('"=" expected');
+      }
+      _pos++;
+      _skipSpace();
+      final quote = _char(_pos);
+      final end = quote == '"' || quote == "'" ? _xml.indexOf(quote, _pos + 1) : -1;
+      final close = _xml.indexOf('?>', _pos);
+      if (end < 0 || close >= 0 && end > close) {
+        throw _error('a quoted value expected');
+      }
+      final value = _xml.substring(_pos + 1, end);
+      if (place == 1 && value != '1.0') {
+        throw _error('the version of XML must be 1.0', _pos);
+      }
+      if (place == 3 && value != 'yes' && value != 'no') {
+        throw _error('"standalone" must be "yes" or "no"', _pos);
+      }
+      _pos = end + 1;
     }
   }
 

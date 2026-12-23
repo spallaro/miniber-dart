@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- `fromXml` checks the XML declaration: the version, which must be `1.0`, then the encoding and
+  `standalone="yes"` or `"no"` if they are there, in this order, each after white space and with
+  its value in quotes. Anything else throws `Asn1ParseException`. Before, whatever came after
+  `<?xml` and a space was skipped.
+- `generateDart` keeps a carriage return and line feed inside a quoted string of a module:
+  the value of the string has them, and the modules read by the generated code are the same.
+  Before, they became a line feed alone.
+- `dart run miniber:generate` writes one line and exits with 1 for a file that is not UTF-8 or
+  can't be read. Before, it ended with a stack trace.
+
 ## 4.7.0
 
 - `elementToJson`, `elementToXml`, `toJson` and `toXml` throw `Asn1ParseException` for an INTEGER
