@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 4.7.0
 
 - `elementToJson`, `elementToXml`, `toJson` and `toXml` throw `Asn1ParseException` for an INTEGER
   or an ENUMERATED of more than 4096 characters, which `fromJson` and `fromXml` don't read.
