@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 4.6.0
 
 - `encode` with CER, or with BER for a node that keeps its indefinite length, throws
   `Asn1ParseException` for an inner node `[UNIVERSAL 0]` without contents. Its octets, `00 00`,
