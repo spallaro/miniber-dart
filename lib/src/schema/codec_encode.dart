@@ -193,6 +193,9 @@ Object? _normalize(Asn1Type? type, Object? given) {
 }
 
 final class _SchemaEncoder {
+  // Contents constraints inside contents constraints, the levels being built.
+  var _containedLevels = 0;
+
   // The SEQUENCE and SET values being built, the innermost last: an identifying component can
   // be of an outer one.
   final List<_BuildFrame> _building = [];
@@ -245,10 +248,17 @@ final class _SchemaEncoder {
         if (value is Uint8List) {
           return Node.octetString(value);
         }
-        final contained = value != null ? _containedOf(position) : null;
+        final contained =
+            value != null && _containedLevels < _maxContainedDepth ? _containedOf(position) : null;
         if (contained != null && _tableOf(contained) == null) {
-          // OCTET STRING (CONTAINING Type), given the value: its DER encoding.
-          return Node.octetString(tree.encode([build(contained, value, path)], EncodingRules.der));
+          // OCTET STRING (CONTAINING Type), given the value: its DER encoding. A type can be the
+          // contents of itself: after the levels decoding reads, the octets must be given.
+          _containedLevels++;
+          try {
+            return Node.octetString(tree.encode([build(contained, value, path)], EncodingRules.der));
+          } finally {
+            _containedLevels--;
+          }
         }
         throw _expected(path, 'Uint8List', value);
       case Asn1TypeKind.objectIdentifier:

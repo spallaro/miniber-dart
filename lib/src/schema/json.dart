@@ -647,6 +647,9 @@ bool _onlyDecimalDigits(String text) {
 }
 
 final class _JsonToValues {
+  // Contents constraints inside contents constraints, the levels being read.
+  var _containedLevels = 0;
+
   // The SEQUENCE and SET values being read, the innermost last, each with the components read
   // so far.
   final List<_BuildFrame> _reading = [];
@@ -748,11 +751,17 @@ final class _JsonToValues {
         }
         return _jsonBits(_jsonBytes(value.text, path, value), bitLength, path, json);
       case Asn1TypeKind.octetString:
-        final inside = _plainContained(position);
+        final inside = _containedLevels < _maxContainedDepth ? _plainContained(position) : null;
         if (inside != null && (json.kind != _JsonKind.string || _jsonIsString(inside))) {
-          // OCTET STRING (CONTAINING Type): the value in it.
-          return tree.encode(
-              [_nodeFromText(inside, read(json, inside, path), path, 'JSON')], EncodingRules.der);
+          // OCTET STRING (CONTAINING Type): the value in it. A type can be the contents of itself:
+          // after the levels decoding reads, the value is the octets.
+          _containedLevels++;
+          try {
+            return tree.encode(
+                [_nodeFromText(inside, read(json, inside, path), path, 'JSON')], EncodingRules.der);
+          } finally {
+            _containedLevels--;
+          }
         }
         if (json.kind != _JsonKind.string) {
           throw _jsonExpected(path, 'hexadecimal digits', json);

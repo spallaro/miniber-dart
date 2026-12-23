@@ -31,7 +31,11 @@ final class _DecodeFrame {
 }
 
 final class _SchemaDecoder {
-  _SchemaDecoder(this._schema, this._strict, this._definedBy, this._checkConstraints);
+  _SchemaDecoder(this._schema, this._strict, this._definedBy, this._checkConstraints,
+      [this._readingDefaults = const []]);
+
+  // The components whose DEFAULT value is being read, the innermost last.
+  final List<Asn1Component> _readingDefaults;
 
   final Asn1Schema _schema;
   final EncodingRules? _strict;
@@ -387,7 +391,7 @@ final class _SchemaDecoder {
         i++;
       } else if (c.canBeAbsent) {
         if (c.defaultValue != null) {
-          fields.add(_defaultElement(c, _schema));
+          fields.add(_defaultElement(c, _schema, _readingDefaults));
         }
       } else {
         throw _decodeError(
@@ -459,7 +463,7 @@ final class _SchemaDecoder {
       if (field != null) {
         fields.add(field);
       } else if (c.defaultValue != null) {
-        fields.add(_defaultElement(c, _schema));
+        fields.add(_defaultElement(c, _schema, _readingDefaults));
       } else if (!c.canBeAbsent) {
         throw _decodeError(path, 'component ${c.name} (${c.type}) is missing', n);
       }
@@ -612,13 +616,32 @@ void _checkEnumerated(Asn1Type t, Asn1Element element, String path, Node n) {
   }
 }
 
-Asn1Element _defaultElement(Asn1Component c, Asn1Schema schema) {
+/// Reads the DEFAULT of a component as decoding does the first time it is needed, when the
+/// modules are read: a value that holds its own component stops with its error now.
+void _readDefault(Asn1Component c, Asn1Schema schema) {
+  try {
+    _defaultElement(c, schema, const []);
+  } on Asn1SchemaException {
+    rethrow;
+  } catch (_) {
+    // What decoding gives when the value is needed, as before.
+  }
+}
+
+/// The element of an absent component with a DEFAULT. [reading] are the components whose DEFAULT
+/// is being read: a value that is absent in its own DEFAULT would be read without end.
+Asn1Element _defaultElement(Asn1Component c, Asn1Schema schema, List<Asn1Component> reading) {
   final definition = c.type.resolve();
+  if (_isStructuredDefault(definition) && reading.contains(c)) {
+    final which = c.name.isEmpty ? 'a component without a name' : 'component ${c.name}';
+    throw Asn1SchemaException('The DEFAULT of $which holds the component itself: the value has no end.',
+        c.type.module.name, c.line, c.column);
+  }
   final node = _isStructuredDefault(definition) ? _defaultNodeOf(c) : null;
   if (node != null) {
     try {
       // The value is read from its node, as one in the data is: so it has all of an element.
-      return _SchemaDecoder(schema, null, null, false).decode(c.type, node, c.name, c.name)
+      return _SchemaDecoder(schema, null, null, false, [...reading, c]).decode(c.type, node, c.name, c.name)
         .._isDefault = true;
     } on Asn1ParseException {
       // Not a value the decoder reads: the element has no value, as before.

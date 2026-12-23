@@ -295,6 +295,7 @@ class _Resolver {
   final _reportedMissingModules = Set<String>();
   final _expanded = Set<Asn1Type>();
   final _expanding = Set<Asn1Type>();
+  var _expandDepth = 0;
 
   _Resolver(this._schema)
       : _modules = _schema.modules,
@@ -499,6 +500,11 @@ class _Resolver {
     everywhere(resolveValueRange, false, false);
     for (final type in _instanceTypes()) {
       _walk(type, resolveValueRange);
+    }
+    // A DEFAULT value in which the component itself is absent has no end (needs the values).
+    everywhere(_checkDefaultNesting, false, false);
+    for (final type in _instanceTypes()) {
+      _walk(type, _checkDefaultNesting);
     }
     // The text of the modules is no longer needed.
     for (final module in _modules) {
@@ -1649,7 +1655,11 @@ class _Resolver {
         final kind = type.kind.label;
         throw _error('COMPONENTS OF in a $kind must refer to a $kind.', c._componentsOf!);
       }
+      if (++_expandDepth > _Parser._maxNesting) {
+        throw _error('COMPONENTS OF nested more than ${_Parser._maxNesting} levels.', c._componentsOf!);
+      }
       _expand(of);
+      _expandDepth--;
       // X.690 25.5: only the root components are included, as copies (they may be re-tagged).
       for (final included in of.components) {
         if (!included.isExtensionAddition) {
@@ -1678,8 +1688,37 @@ class _Resolver {
     // COMPONENTS OF can bring in a second component without a name: it is named as one written here.
     _nameUnnamed(components);
     type.components = components;
+    // The types written inside the components, while this one is still being expanded: one that
+    // includes the components of this type would hold itself, and be expanded without end.
+    for (final c in components) {
+      _expandInside(c.type);
+    }
     _expanding.remove(type);
     _expanded.add(type);
+  }
+
+  /// Expands the SEQUENCE, SET or CHOICE written inside a type: the type itself, or what its
+  /// elements or its contents are. Not through references.
+  void _expandInside(Asn1Type? inside) {
+    var type = inside;
+    while (type != null && type.kind != Asn1TypeKind.reference) {
+      if (type.kind == Asn1TypeKind.sequence || type.kind == Asn1TypeKind.set || type.kind == Asn1TypeKind.choice) {
+        _expand(type);
+        return;
+      }
+      type = type.elementType ?? type.contained;
+    }
+  }
+
+  /// Reads the DEFAULT values that are read as data is (those of the structured types), as
+  /// decoding does the first time one is needed: one that holds its own component, absent, is
+  /// found now.
+  void _checkDefaultNesting(Asn1Type type) {
+    for (final c in type.components) {
+      if (c.defaultValue != null && _isStructuredDefault(c.type.resolve())) {
+        _readDefault(c, _schema);
+      }
+    }
   }
 
   // --- 3. Tag modes, named numbers ---

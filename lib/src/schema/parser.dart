@@ -1516,7 +1516,14 @@ class _Parser {
         {
           _next();
           _expect('OF');
-          final named = _parseUntaggedType(); // the class, written as a type would be
+          // The class, written as a type would be. INSTANCE OF INSTANCE OF ... is a level each time.
+          _enter(t);
+          final Asn1Type named;
+          try {
+            named = _parseUntaggedType();
+          } finally {
+            _nesting--;
+          }
           if (named.kind != Asn1TypeKind.reference ||
               named.target != null ||
               named._classReference != null) {

@@ -17,10 +17,22 @@ final BigInt _ticksPerSecond = BigInt.from(10000000);
 final BigInt _ticksPerMinute = BigInt.from(600000000);
 final BigInt _ticksPerHour = BigInt.parse('36000000000');
 
+final List<String> _hexOfOctet = List.generate(256, (octet) => octet.toRadixString(16).padLeft(2, '0'));
+
 BigInt _twosComplement(Uint8List c, int start) {
   var value = BigInt.zero;
-  for (var i = start; i < c.length; i++) {
-    value = (value << 8) | BigInt.from(c[i]);
+  if (c.length - start <= 16) {
+    for (var i = start; i < c.length; i++) {
+      value = (value << 8) | BigInt.from(c[i]);
+    }
+  } else {
+    // A shift for every octet takes a time that grows with the square of the length: a long
+    // value is read from its hexadecimal digits, all at once.
+    final digits = StringBuffer();
+    for (var i = start; i < c.length; i++) {
+      digits.write(_hexOfOctet[c[i]]);
+    }
+    value = BigInt.parse(digits.toString(), radix: 16);
   }
   return (c[start] & 0x80) != 0 ? value - (BigInt.one << (8 * (c.length - start))) : value;
 }
@@ -28,11 +40,30 @@ BigInt _twosComplement(Uint8List c, int start) {
 // Two's complement, in the fewest octets.
 Uint8List _integerContents(BigInt value) {
   final octets = value.bitLength ~/ 8 + 1;
-  var rest = value.toUnsigned(8 * octets);
   final ret = Uint8List(octets);
-  for (var i = octets - 1; i >= 0; i--) {
-    ret[i] = (rest & _byteMask).toInt();
-    rest >>= 8;
+  if (octets <= 16) {
+    var rest = value.toUnsigned(8 * octets);
+    for (var i = octets - 1; i >= 0; i--) {
+      ret[i] = (rest & _byteMask).toInt();
+      rest >>= 8;
+    }
+    return ret;
+  }
+  // A shift for every octet takes a time that grows with the square of the length: the octets of
+  // a long value are taken from its hexadecimal digits, all at once. A negative value is the
+  // complement of -value - 1, which has the same number of octets.
+  final digits = (value.isNegative ? -value - BigInt.one : value).toRadixString(16);
+  // The digits fill the octets from the last one: the first octets, and half of one, can be left 0.
+  var at = 2 * octets - digits.length;
+  for (var i = 0; i < digits.length; i++, at++) {
+    final code = digits.codeUnitAt(i);
+    final digit = code <= 0x39 ? code - 0x30 : code - 0x57;
+    ret[at >> 1] |= at.isEven ? digit << 4 : digit;
+  }
+  if (value.isNegative) {
+    for (var i = 0; i < octets; i++) {
+      ret[i] ^= 0xff;
+    }
   }
   return ret;
 }
