@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 4.7.1
 
 - `fromXml` checks the XML declaration: the version, which must be `1.0`, then the encoding and
   `standalone="yes"` or `"no"` if they are there, in this order, each after white space and with
