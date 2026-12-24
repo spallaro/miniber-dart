@@ -7,9 +7,7 @@ part of 'tree.dart';
 /// A list of nodes, which can't be changed: the nodes [decode] gives, and the inner nodes of a
 /// node.
 final class Nodes extends UnmodifiableListView<Node> {
-  Nodes._(List<Node> items)
-      : _items = items,
-        super(items);
+  Nodes._(List<Node> super.items) : _items = items;
 
   /// Nodes from a list of them.
   factory Nodes.of(Iterable<Node> nodes) => Nodes._(List<Node>.of(nodes));

@@ -305,9 +305,9 @@ class _Resolver {
   final Asn1Schema _schema;
   final List<Asn1Module> _modules;
   final List<Asn1Diagnostic> _diagnostics;
-  final _reportedMissingModules = Set<String>();
-  final _expanded = Set<Asn1Type>();
-  final _expanding = Set<Asn1Type>();
+  final _reportedMissingModules = <String>{};
+  final _expanded = <Asn1Type>{};
+  final _expanding = <Asn1Type>{};
   var _expandDepth = 0;
 
   _Resolver(this._schema)
@@ -316,12 +316,12 @@ class _Resolver {
 
   void run() {
     final schema = _schema;
-    final linkReference = (Asn1Type t) => _linkReference(t);
-    final expand = (Asn1Type t) => _expand(t);
-    final finish = (Asn1Type t) => _finish(t);
-    final checkChoiceNesting = (Asn1Type t) => _checkChoiceNesting(t);
-    final resolveDefaults = (Asn1Type t) => _resolveDefaults(t);
-    final resolveValueRange = (Asn1Type t) => _resolveValueRange(t);
+    void linkReference(Asn1Type t) => _linkReference(t);
+    void expand(Asn1Type t) => _expand(t);
+    void finish(Asn1Type t) => _finish(t);
+    void checkChoiceNesting(Asn1Type t) => _checkChoiceNesting(t);
+    void resolveDefaults(Asn1Type t) => _resolveDefaults(t);
+    void resolveValueRange(Asn1Type t) => _resolveValueRange(t);
     // A module is known by its name and by its identifier: an import that names a module no one
     // has, with the identifier of one that is there, is from that one. (RFC 5911 imports from
     // "PKIX-CommonTypes" with the identifier of PKIX-CommonTypes-2009.)
@@ -400,10 +400,10 @@ class _Resolver {
               type._argumentsStart >= 0) {
             continue;
           }
-          final _same = _findClass(type.referenceName!, type.referenceModule, module);
-          if (_same != null) {
+          final same = _findClass(type.referenceName!, type.referenceModule, module);
+          if (same != null) {
             module.types.remove(type.name!);
-            module.classes[type.name!] = _same;
+            module.classes[type.name!] = same;
             module._unsupportedNames.add(type.name!);
             renamed++;
           }
@@ -424,7 +424,7 @@ class _Resolver {
     // Parameterized objects and object sets, parameterized types (read once for each way they
     // are used), CLASS.&field as a type and the object sets of the table constraints. What one
     // of these reads can use the others: again, until nothing new comes out.
-    final count = () => _allSets.length + _allObjects.length + _instances.length;
+    int count() => _allSets.length + _allObjects.length + _instances.length;
     for (var round = 0, before = -1; round < 20 && before != count(); round++) {
       before = count();
       _expandParameterizedObjects();
@@ -501,7 +501,7 @@ class _Resolver {
         module.objectIdentifier = _tryOid(module._headerOid!, module, false);
       }
       for (final value in module.values.values) {
-        _resolveValueAssignment(value, Set());
+        _resolveValueAssignment(value, {});
       }
     }
     everywhere(resolveDefaults, false, false);
@@ -521,9 +521,10 @@ class _Resolver {
     }
     // A constraint can't include the type it is written for (needs the values).
     final List<Asn1Type> constrained = [];
-    final addConstrained = (Asn1Type type) {
+    void addConstrained(Asn1Type type) {
       if (type.constraint != null) constrained.add(type);
-    };
+    }
+
     for (final module in _modules) {
       for (final type in module.types.values) {
         _walk(type, addConstrained);
@@ -648,7 +649,6 @@ class _Resolver {
           column));
     }
 
-    ;
     // name{parameters} GOVERNOR ::= { ... }: a parameterized object or object set if the governor
     // is a class, or one of the parameters. A parameterized value otherwise.
     for (final module in _modules) {
@@ -774,16 +774,16 @@ class _Resolver {
   // ---------------------------------------------------------------
 
   // A parameterized type with what is given for its parameters: read once.
-  final _instances = Map<String, Asn1Type>();
+  final _instances = <String, Asn1Type>{};
 
   void _expandParameterized() {
     final List<({Asn1Type type, int depth})> pending = [];
-    final findAt = (Asn1Type root, int depth) => _walk(root, (t) {
+    void findAt(Asn1Type root, int depth) => _walk(root, (t) {
           if (t._argumentsStart >= 0 && t.target == null && t.kind == Asn1TypeKind.reference) {
             pending.add((type: t, depth: depth));
           }
         });
-    final find = (Asn1Type root) => findAt(root, 1);
+    void find(Asn1Type root) => findAt(root, 1);
     for (final module in _modules) {
       for (final type in _classTypes(module)) {
         find(type);
@@ -845,11 +845,11 @@ class _Resolver {
   // Fields of classes as types, table constraints (X.681 14, X.682 10).
   // ---------------------------------------------------------------
 
-  final _classFieldsDone = Set<Asn1Type>();
+  final _classFieldsDone = <Asn1Type>{};
 
   void _resolveClassFields() {
-    final found = Set<Asn1Type>();
-    final find = (Asn1Type root) => _walk(root, (t) {
+    final found = <Asn1Type>{};
+    void find(Asn1Type root) => _walk(root, (t) {
           if (t._classReference != null) found.add(t);
         });
     for (final module in _modules) {
@@ -934,8 +934,8 @@ class _Resolver {
         } catch (ex) {
           if (ex is! Asn1SchemaException) rethrow;
           _warn(
-              'The table constraint of $written is not supported (${_trimEnd(ex.message, '.')}): ' +
-                  'its values are kept as plain nodes.',
+              'The table constraint of $written is not supported (${_trimEnd(ex.message, '.')}): '
+              'its values are kept as plain nodes.',
               type);
         }
       }
@@ -958,11 +958,11 @@ class _Resolver {
   Asn1ObjectSet _tableSet(Asn1Type type, Asn1Class objectClass) {
     final set = _Parser.parseObjectSetAt(
         type.module, type._tableStart, null, objectClass, _diagnostics, type._environment);
-    final _same = _theSetItIs(set);
-    if (_same == set) {
+    final same = _theSetItIs(set);
+    if (same == set) {
       _collectSet(set);
     }
-    return _same;
+    return same;
   }
 
   /// { OtherSet } is OtherSet: the set a set written in place stands for, if it is one alone.
@@ -987,7 +987,7 @@ class _Resolver {
     return set;
   }
 
-  final _identities = Map<Object, int>();
+  final _identities = <Object, int>{};
 
   /// What tells an argument from another: two uses with the same arguments are one type.
   String _argumentKey(_Argument argument, Asn1Module use) {
@@ -1107,7 +1107,7 @@ class _Resolver {
 
   static Map<String, _Argument> _environmentOf(
       _ParameterizedType definition, List<_Argument> given) {
-    final environment = Map<String, _Argument>();
+    final environment = <String, _Argument>{};
     for (var i = 0; i < given.length; i++) {
       environment[definition.parameters[i].name] = given[i];
     }
@@ -1119,8 +1119,8 @@ class _Resolver {
   // ---------------------------------------------------------------
 
   // A parameterized class, or value, with what is given for its parameters: read once.
-  final _classInstances = Map<String, Asn1Class>();
-  final _valueInstances = Map<String, Asn1ValueAssignment>();
+  final _classInstances = <String, Asn1Class>{};
+  final _valueInstances = <String, Asn1ValueAssignment>{};
 
   /// CLASS{...}: the parameterized class, read with what is given for its parameters. Null if no
   /// parameterized class has that name.
@@ -1193,7 +1193,7 @@ class _Resolver {
   // ---------------------------------------------------------------
 
   // A parameterized object or object set with what is given for its parameters: read once.
-  final _objectInstances = Map<String, Object /*Asn1Object | Asn1ObjectSet*/ >();
+  final _objectInstances = <String, Object /*Asn1Object | Asn1ObjectSet*/ >{};
   var _checkedSets = 0;
 
   /// Name{...} in the object sets read so far: the object or the set, read with what is given for the parameters.
@@ -1250,8 +1250,8 @@ class _Resolver {
         } catch (ex) {
           if (ex is! Asn1SchemaException) rethrow;
           _diagnostics.add(Asn1Diagnostic._(
-              'Parameterized ${element._reference}{...} is not supported (${_trimEnd(ex.message, '.')}): ' +
-                  'left out of the object set${set.name != null ? ' ' + set.name! : ''}.',
+              'Parameterized ${element._reference}{...} is not supported (${_trimEnd(ex.message, '.')}): '
+              'left out of the object set${set.name != null ? ' ${set.name!}' : ''}.',
               set.module.name,
               element.line,
               element.column));
@@ -1380,9 +1380,9 @@ class _Resolver {
         }
       }
     }
-    final done = Set<Asn1ObjectSet>();
+    final done = <Asn1ObjectSet>{};
     for (final set in _allSets) {
-      _flatten(set, done, Set());
+      _flatten(set, done, {});
     }
   }
 
@@ -1396,9 +1396,9 @@ class _Resolver {
     try {
       if (type?.kind == Asn1TypeKind.objectIdentifier || type?.kind == Asn1TypeKind.relativeOid) {
         value.objectIdentifier ??=
-            _oid(value, item.module, Set(), type!.kind == Asn1TypeKind.relativeOid);
+            _oid(value, item.module, {}, type!.kind == Asn1TypeKind.relativeOid);
       } else if (type?.kind == Asn1TypeKind.integer || type?.kind == Asn1TypeKind.enumerated) {
-        value.number ??= _integerValue(value, item.module, Set(), type);
+        value.number ??= _integerValue(value, item.module, {}, type);
       }
     } catch (ex) {
       if (ex is! _MissingModuleValue) rethrow;
@@ -1425,7 +1425,7 @@ class _Resolver {
     }
     visiting.add(set);
     final List<Asn1Object> objects = [];
-    final seen = Set<Asn1Object>();
+    final seen = <Asn1Object>{};
     for (final element in set._elements) {
       for (final item in _evaluate(element, set, done, visiting)) {
         if (item.objectClass != set.objectClass) {
@@ -1459,14 +1459,15 @@ class _Resolver {
   List<Asn1Object> _evaluate(_ObjectSetElement element, Asn1ObjectSet set, Set<Asn1ObjectSet> done,
       Set<Asn1ObjectSet> visiting) {
     List<Asn1Object> result = [];
-    final leftOut = set.name != null ? ' ' + set.name! : '';
+    final leftOut = set.name != null ? ' ${set.name!}' : '';
     final seen = _SameObjects(_uniqueValues);
-    final add = (Asn1Object item) {
+    void add(Asn1Object item) {
       if (!seen.contains(item)) {
         result.add(item);
         seen.add(item);
       }
-    };
+    }
+
     if (element.allOfClass) {
       // ALL: the objects of the class that have a name in the modules given. Others can be met
       // too: the set is open, like one with "...".
@@ -1524,8 +1525,8 @@ class _Resolver {
       } else {
         // Not defined, skipped, or of a module that was not given.
         _diagnostics.add(Asn1Diagnostic._(
-            '${element._reference}${element._argumentsStart >= 0 ? '{...}' : ''} is not available: ' +
-                'left out of the object set$leftOut.',
+            '${element._reference}${element._argumentsStart >= 0 ? '{...}' : ''} is not available: '
+            'left out of the object set$leftOut.',
             set.module.name,
             element.line,
             element.column));
@@ -1560,7 +1561,7 @@ class _Resolver {
   /// Visits a type and the types inside it (not through references), once per pass.
   void _walk(Asn1Type root, void Function(Asn1Type type) action) {
     final stack = [root];
-    final seen = Set<Asn1Type>();
+    final seen = <Asn1Type>{};
     while (stack.isNotEmpty) {
       final t = stack.removeLast();
       if (seen.contains(t)) continue;
@@ -1842,11 +1843,11 @@ class _Resolver {
     }
   }
 
-  final _checkedChoices = Set<Asn1Type>();
+  final _checkedChoices = <Asn1Type>{};
 
   void _checkChoiceNesting(Asn1Type type) {
     if (type.kind == Asn1TypeKind.choice) {
-      _checkChoice(type, Set(), type);
+      _checkChoice(type, {}, type);
     }
   }
 
@@ -1875,12 +1876,12 @@ class _Resolver {
   }
 
   void _resolveNamedNumbers(Asn1Type type) {
-    final used = Set<BigInt>();
+    final used = <BigInt>{};
     for (final n in type.namedNumbers) {
       if (n.value == null) continue;
       BigInt? number;
       try {
-        number = _integerValue(n.value!, type.module, Set());
+        number = _integerValue(n.value!, type.module, {});
       } catch (ex) {
         if (ex is! _MissingModuleValue) rethrow;
         number = null;
@@ -1919,7 +1920,7 @@ class _Resolver {
 
   // --- 4. Values ---
 
-  final _resolved = Set<Asn1ValueAssignment>();
+  final _resolved = <Asn1ValueAssignment>{};
 
   void _resolveValueAssignment(Asn1ValueAssignment assignment, Set<Asn1ValueAssignment> visiting) {
     if (_resolved.contains(assignment)) {
@@ -1978,7 +1979,7 @@ class _Resolver {
       if (value == null || value.number != null) continue;
       final t = c.type.resolve();
       if (t?.kind == Asn1TypeKind.integer || t?.kind == Asn1TypeKind.enumerated) {
-        value.number = _integerValue(value, type.module, Set(), t);
+        value.number = _integerValue(value, type.module, {}, t);
       } else if (t?.kind == Asn1TypeKind.objectIdentifier &&
           (value.kind == Asn1ValueKind.braces || value.kind == Asn1ValueKind.identifier)) {
         value.objectIdentifier = _tryOid(value, type.module, true);
@@ -1996,7 +1997,7 @@ class _Resolver {
           ? _findValue(value.text, module)
           : null;
       if (assignment != null) {
-        _resolveValueAssignment(assignment, Set());
+        _resolveValueAssignment(assignment, {});
         value._referenced = assignment;
         _linkReferences(assignment.value, assignment.module, depth + 1);
       }
@@ -2028,7 +2029,7 @@ class _Resolver {
 
   String? _tryOid(Asn1Value value, Asn1Module module, bool allowReferences) {
     try {
-      return _oid(value, module, allowReferences ? Set() : null, false);
+      return _oid(value, module, allowReferences ? <Asn1ValueAssignment>{} : null, false);
     } catch (ex) {
       if (ex is Asn1SchemaException || ex is _MissingModuleValue) {
         return null;
@@ -2118,7 +2119,7 @@ class _Resolver {
       }
       if (e.elements.length == 1) {
         // name(valuereference)
-        final number = _integerValue(e.elements[0], module, visiting ?? Set());
+        final number = _integerValue(e.elements[0], module, visiting ?? <Asn1ValueAssignment>{});
         if (number == null) {
           throw _errorAt('${e.elements[0]} is not an INTEGER value.', e, module);
         }
@@ -2256,7 +2257,7 @@ Asn1Type _unsupported(String name, Asn1Type at) {
 
 /// The type, without its own tag, is an untagged CHOICE, ANY or open type.
 bool _isUntaggedChoiceLike(Asn1Type type) {
-  final choiceLike = (Asn1TypeKind kind) =>
+  bool choiceLike(Asn1TypeKind kind) =>
       kind == Asn1TypeKind.choice || kind == Asn1TypeKind.any || kind == Asn1TypeKind.openType;
   if (choiceLike(type.kind)) {
     return true;
@@ -2423,8 +2424,7 @@ final class _SameObjects {
     }
     final identifier = value.objectIdentifier;
     final number = value.number;
-    return identifier != null &&
-            (_identifiers[item.objectClass]?.contains(identifier) ?? false) ||
+    return identifier != null && (_identifiers[item.objectClass]?.contains(identifier) ?? false) ||
         number != null && (_numbers[item.objectClass]?.contains(number) ?? false);
   }
 

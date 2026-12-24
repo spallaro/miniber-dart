@@ -208,7 +208,7 @@ class _Parser {
     final tokens = _tokens;
     final start = _pos;
     final first = _peek();
-    final pending = (String name) => module._pendingSetNames.contains(name);
+    bool pending(String name) => module._pendingSetNames.contains(name);
     try {
       if (first.isTypeReference) {
         if (_peek(1).isText('::=')) {
@@ -404,9 +404,8 @@ class _Parser {
         return;
       }
       throw _error('Expected an assignment, found $first.', first);
-    } catch (_unsupported) {
-      if (_unsupported is! _UnsupportedAssignment) rethrow;
-      _warn(_unsupported.message, first);
+    } on _UnsupportedAssignment catch (unsupported) {
+      _warn(unsupported.message, first);
       module._unsupportedNames.add(first.text);
       _skipToNextAssignment(start);
     }
@@ -845,7 +844,7 @@ class _Parser {
     if (t.isTypeReference && _peek().isText('.') && _peek(1).kind == _TokenKind.identifier) {
       _next();
       last = _next();
-      text += '.' + last.text;
+      text += '.${last.text}';
     }
     if (lower != null && last.isValueReference != lower) {
       throw _error(
@@ -1160,7 +1159,7 @@ class _Parser {
       if (valueSet != null) {
         // A set of values: where the parameter is written, in a constraint, it is the set in
         // parentheses.
-        argument.text = '(' + valueSet.substring(1, valueSet.length - 1).trim() + ')';
+        argument.text = '(${valueSet.substring(1, valueSet.length - 1).trim()})';
       }
       list.add(argument);
     }
@@ -1483,7 +1482,7 @@ class _Parser {
           // SEQUENCE OF, SEQUENCE SIZE (...) OF, SEQUENCE (SIZE (...)) OF.
           String? constraint;
           if (_accept('SIZE')) {
-            constraint = 'SIZE ' + _parseConstraintText();
+            constraint = 'SIZE ${_parseConstraintText()}';
           } else if (_peek().isText('(')) {
             constraint = _parseConstraintText();
           }
@@ -1535,7 +1534,7 @@ class _Parser {
           // X.681 annex C: INSTANCE OF CLASS is
           // [UNIVERSAL 8] IMPLICIT SEQUENCE { type-id CLASS.&id, value [0] EXPLICIT CLASS.&Type },
           // and a table constraint on it is on both components, the value identified by type-id.
-          final field = (String path) {
+          Asn1Type field(String path) {
             final type = _newType(Asn1TypeKind.openType, t);
             type._classReference = named.referenceName;
             type._classModule = named.referenceModule;
@@ -1543,7 +1542,8 @@ class _Parser {
             type._classArgumentsStart = named._argumentsStart; // INSTANCE OF CLASS{...}
             type._instanceOf = named.toString();
             return type;
-          };
+          }
+
           final id = field('&id');
           final value = field('&Type');
           value.tag = Tag.context(0);
@@ -1728,7 +1728,7 @@ class _Parser {
   Asn1Value _parseRealNumber(Asn1Value integer) {
     var text = integer.text;
     var column = integer.column + text.length;
-    final follows = (_Token token) => token.line == integer.line && token.column == column;
+    bool follows(_Token token) => token.line == integer.line && token.column == column;
     final dot = _peek();
     final digits = _peek(1);
     if (dot.kind == _TokenKind.symbol &&
@@ -1739,7 +1739,7 @@ class _Parser {
         digits.column == column + 1) {
       _next();
       _next();
-      text += '.' + digits.text;
+      text += '.${digits.text}';
       column += 1 + digits.text.length;
     }
     final exponent = _peek();
@@ -1758,7 +1758,7 @@ class _Parser {
     if (t.isText('-') && _peek(1).kind == _TokenKind.number) {
       _next();
       final n = _next();
-      final negative = Asn1Value._(Asn1ValueKind.integer, '-' + n.text, t.line, t.column);
+      final negative = Asn1Value._(Asn1ValueKind.integer, '-${n.text}', t.line, t.column);
       negative.number = -BigInt.parse(n.text);
       return negative;
     }
@@ -1781,7 +1781,7 @@ class _Parser {
     var type = _parseType();
     _expect('::=');
     final set = _parseConstraintText('{', '}');
-    final constraint = '(' + set.substring(1, set.length - 1).trim() + ')';
+    final constraint = '(${set.substring(1, set.length - 1).trim()})';
     if (type.name != null ||
         type.constraint != null ||
         type.kind == Asn1TypeKind.reference && type.target != null) {

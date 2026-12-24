@@ -96,13 +96,13 @@ class _SingleValue implements _Asn1Constraint {
 
   @override
   _Answer test(Object? value, bool alphabet, _Context context) {
-    final _expected = _literal;
-    if (value is BigInt && _expected is BigInt || value is bool && _expected is bool) {
-      return value == _expected ? _Answer.yes : _Answer.no;
+    final expected = _literal;
+    if (value is BigInt && expected is BigInt || value is bool && expected is bool) {
+      return value == expected ? _Answer.yes : _Answer.no;
     }
-    if (value is String && _expected is String) {
+    if (value is String && expected is String) {
       // In a permitted alphabet a string is the set of its characters (51.7.3).
-      final allowed = alphabet ? _expected.contains(value) : value == _expected;
+      final allowed = alphabet ? expected.contains(value) : value == expected;
       return allowed ? _Answer.yes : _Answer.no;
     }
     return _Answer.unknown;
@@ -595,7 +595,7 @@ class _ConstraintParser {
     var text = name.text;
     if (_peek().isText('.') && _peek(1).isTypeReference) {
       _pos++;
-      text += '.' + _next().text;
+      text += '.${_next().text}';
     }
     return _Contained(text, _module);
   }

@@ -935,7 +935,7 @@ final class _Generator {
     for (final m in members) {
       final context = '$name${_dartName(m.key)}';
       final s = shape(m.type);
-      final field = '${_e}.field(${_quoted(m.name)})';
+      final field = '$_e.field(${_quoted(m.name)})';
       final asn1Name = _quoted(m.name);
       if (s.kind == _ShapeKind.asn1Null) {
         if (!m.optional) {
