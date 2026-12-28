@@ -237,16 +237,9 @@ final class Asn1Element {
       return null;
     }
     final compact = text.replaceAll('-', '').replaceAll(':', '').replaceAll('T', '');
-    final allDigits =
-        compact.length == digits && compact.codeUnits.every((c) => c >= 0x30 && c <= 0x39);
-    int part(int start, int length) => int.parse(compact.substring(start, start + length));
-    Asn1Time? value;
-    if (allDigits) {
-      value = digits == 6
-          ? buildTime(1, 1, 1, part(0, 2), part(2, 2), part(4, 2), BigInt.zero, 0)
-          : buildTime(part(0, 4), part(4, 2), part(6, 2), digits == 14 ? part(8, 2) : 0,
-              digits == 14 ? part(10, 2) : 0, digits == 14 ? part(12, 2) : 0, BigInt.zero, 0);
-    }
+    final value = compact.length == digits && _onlyDecimalDigits(compact)
+        ? _timeFromDigits(compact, digits)
+        : null;
     if (value == null) {
       // The text came from the data.
       throw Asn1ParseException(node != null
@@ -311,28 +304,16 @@ final class Asn1Element {
   String _valueText() {
     final value = _value;
     if (value == null) {
-      return kind == Asn1TypeKind.asn1Null
-          ? 'NULL'
-          : _isDefault
-              ? '(default)'
-              : '-';
+      return _absentText();
     }
     if (value is bool) {
       return value ? 'TRUE' : 'FALSE';
     }
     if (value is BigInt) {
-      // Writing a number in decimal takes time quadratic in its size, and the size comes from
-      // the data: beyond 64 octets, only the size is written.
-      final size = integerContents(value).length;
-      if (size > 64) {
-        return '<INTEGER, $size bytes>';
-      }
-      return _namedValue != null ? '$_namedValue($value)' : value.toString();
+      return _bigIntText(value);
     }
     if (value is String) {
-      return kind == Asn1TypeKind.objectIdentifier || kind == Asn1TypeKind.relativeOid
-          ? value
-          : '"$value"';
+      return _stringText(value);
     }
     if (value is Uint8List) {
       return "'${value.map(hex2).join()}'H";
@@ -346,7 +327,55 @@ final class Asn1Element {
     final node = value as Node;
     return '<${node.tag}, ${node.length} bytes>';
   }
+
+  /// What stands for a value that is not there.
+  String _absentText() {
+    if (kind == Asn1TypeKind.asn1Null) {
+      return 'NULL';
+    }
+    return _isDefault ? '(default)' : '-';
+  }
+
+  /// An INTEGER or ENUMERATED value, with its name if it has one.
+  String _bigIntText(BigInt value) {
+    // Writing a number in decimal takes time quadratic in its size, and the size comes from
+    // the data: beyond 64 octets, only the size is written.
+    final size = integerContents(value).length;
+    if (size > 64) {
+      return '<INTEGER, $size bytes>';
+    }
+    return _namedValue != null ? '$_namedValue($value)' : value.toString();
+  }
+
+  /// A value kept as text: an OBJECT IDENTIFIER as it is, a string between quotes.
+  String _stringText(String value) =>
+      kind == Asn1TypeKind.objectIdentifier || kind == Asn1TypeKind.relativeOid
+          ? value
+          : '"$value"';
 }
+
+/// The time written by the digits of a TIME-OF-DAY (6), of a DATE (8) or of a DATE-TIME (14); null
+/// if they are not a time.
+Asn1Time? _timeFromDigits(String compact, int digits) {
+  if (digits == 6) {
+    return buildTime(1, 1, 1, _digitsPart(compact, 0, 2), _digitsPart(compact, 2, 2),
+        _digitsPart(compact, 4, 2), BigInt.zero, 0);
+  }
+  final withTime = digits == 14;
+  return buildTime(
+      _digitsPart(compact, 0, 4),
+      _digitsPart(compact, 4, 2),
+      _digitsPart(compact, 6, 2),
+      withTime ? _digitsPart(compact, 8, 2) : 0,
+      withTime ? _digitsPart(compact, 10, 2) : 0,
+      withTime ? _digitsPart(compact, 12, 2) : 0,
+      BigInt.zero,
+      0);
+}
+
+/// The number written by some of the digits of a text.
+int _digitsPart(String text, int start, int length) =>
+    int.parse(text.substring(start, start + length));
 
 final BigInt _safeMaximum = BigInt.parse('9007199254740991');
 final BigInt _safeMinimum = -_safeMaximum;

@@ -125,16 +125,7 @@ class _Parser {
     if (_peek().kind == _TokenKind.identifier && _peek(1).isText('INSTRUCTIONS')) {
       _pos += 2; // encoding reference default, e.g. XER INSTRUCTIONS
     }
-    if (_accept('EXPLICIT')) {
-      _expect('TAGS');
-      module.tagDefault = Asn1TagDefault.explicit;
-    } else if (_accept('IMPLICIT')) {
-      _expect('TAGS');
-      module.tagDefault = Asn1TagDefault.implicit;
-    } else if (_accept('AUTOMATIC')) {
-      _expect('TAGS');
-      module.tagDefault = Asn1TagDefault.automatic;
-    }
+    _parseTagDefault(module);
     if (_accept('EXTENSIBILITY')) {
       _expect('IMPLIED');
       module.extensibilityImplied = true;
@@ -142,12 +133,7 @@ class _Parser {
     _expect('::=');
     _expect('BEGIN');
     if (_accept('EXPORTS')) {
-      while (!_accept(';')) {
-        if (_peek().kind == _TokenKind.endOfText || _peek().isText('END')) {
-          throw _error('Expected ";" at the end of EXPORTS.', _peek());
-        }
-        _next();
-      }
+      _skipExports();
     }
     if (_accept('IMPORTS')) {
       _parseImports();
@@ -163,30 +149,37 @@ class _Parser {
     return module;
   }
 
+  /// EXPLICIT TAGS, IMPLICIT TAGS or AUTOMATIC TAGS in the header of a module, if written.
+  void _parseTagDefault(Asn1Module module) {
+    if (_accept('EXPLICIT')) {
+      _expect('TAGS');
+      module.tagDefault = Asn1TagDefault.explicit;
+    } else if (_accept('IMPLICIT')) {
+      _expect('TAGS');
+      module.tagDefault = Asn1TagDefault.implicit;
+    } else if (_accept('AUTOMATIC')) {
+      _expect('TAGS');
+      module.tagDefault = Asn1TagDefault.automatic;
+    }
+  }
+
+  /// What a module exports, after EXPORTS: skipped up to its ";".
+  void _skipExports() {
+    while (!_accept(';')) {
+      if (_peek().kind == _TokenKind.endOfText || _peek().isText('END')) {
+        throw _error('Expected ";" at the end of EXPORTS.', _peek());
+      }
+      _next();
+    }
+  }
+
   void _parseImports() {
     final module = _module!;
     while (!_accept(';')) {
-      final List<_Token> symbols = [];
-      do {
-        final symbol = _expectIdentifier('an imported symbol');
-        if (_peek().isText('{') && _peek(1).isText('}')) {
-          _pos += 2; // parameterized reference: Name{}
-        }
-        symbols.add(symbol);
-      } while (_accept(','));
+      final symbols = _parseImportedSymbols();
       _expect('FROM');
       final from = _expectIdentifier('a module name');
-      // AssignedIdentifier: an OID, or a value reference not followed by "," or FROM (X.680 13.13).
-      Asn1Value? identifier;
-      if (_peek().isText('{')) {
-        identifier = _parseBraces();
-      } else if (_peek().isValueReference && !_peek(1).isText(',') && !_peek(1).isText('FROM')) {
-        _next();
-      }
-      if (_peek().isText('WITH') &&
-          (_peek(1).isText('SUCCESSORS') || _peek(1).isText('DESCENDANTS'))) {
-        _pos += 2;
-      }
+      final identifier = _parseAssignedIdentifier();
       final imported = _ImportedModule(from.text, from.line, from.column);
       imported.identifier = identifier;
       module._importedModules.add(imported);
@@ -199,216 +192,316 @@ class _Parser {
     }
   }
 
+  /// The symbols imported from one module: names separated by commas, up to FROM.
+  List<_Token> _parseImportedSymbols() {
+    final List<_Token> symbols = [];
+    do {
+      final symbol = _expectIdentifier('an imported symbol');
+      if (_peek().isText('{') && _peek(1).isText('}')) {
+        _pos += 2; // parameterized reference: Name{}
+      }
+      symbols.add(symbol);
+    } while (_accept(','));
+    return symbols;
+  }
+
+  /// What follows the name of a module in IMPORTS: its identifier, kept if it is an OID.
+  Asn1Value? _parseAssignedIdentifier() {
+    // AssignedIdentifier: an OID, or a value reference not followed by "," or FROM (X.680 13.13).
+    Asn1Value? identifier;
+    if (_peek().isText('{')) {
+      identifier = _parseBraces();
+    } else if (_peek().isValueReference && !_peek(1).isText(',') && !_peek(1).isText('FROM')) {
+      _next();
+    }
+    if (_peek().isText('WITH') &&
+        (_peek(1).isText('SUCCESSORS') || _peek(1).isText('DESCENDANTS'))) {
+      _pos += 2;
+    }
+    return identifier;
+  }
+
   // ---------------------------------------------------------------
   // Assignments.
   // ---------------------------------------------------------------
 
   void _parseAssignment() {
     final module = _module!;
-    final tokens = _tokens;
     final start = _pos;
     final first = _peek();
-    bool pending(String name) => module._pendingSetNames.contains(name);
     try {
       if (first.isTypeReference) {
-        if (_peek(1).isText('::=')) {
-          _pos += 2;
-          if (_peek().isText('CLASS')) {
-            Asn1Class parsed;
-            try {
-              parsed = _parseClass(first);
-            } catch (ex) {
-              if (ex is! Asn1SchemaException) rethrow;
-              // A form of class definition that is not understood: the module is still read.
-              _syntaxHalf = 0;
-              throw _UnsupportedAssignment(
-                  'Information object class ${first.text} is not supported (${_trimEnd(ex.message, '.')}): skipped.');
-            }
-            if (module.classes.containsKey(first.text) || module.types.containsKey(first.text)) {
-              throw _error('${first.text} is defined twice.', first);
-            }
-            module.classes[first.text] = parsed;
-            // Not a type: where it is written as one, it stands for an open type.
-            module._unsupportedNames.add(first.text);
-            return;
-          }
-          final type = _parseType();
-          type.name = first.text;
-          _addType(first, type);
-          return;
-        }
-        if (_peek(1).isText('MACRO')) {
-          _skipMacro(first);
-          return;
-        }
-        if (_peek(1).isText('{')) {
-          // Name { parameters } ::= Type: kept, and read where it is used.
-          _pos++;
-          final parameters = _parseParameters();
-          if (parameters != null && _tryParameterizedObjects(first, parameters, true)) {
-            return;
-          }
-          if (parameters != null && !_peek().isText('::=') && _isValueSetOfType(0)) {
-            // Name { parameters } Type ::= { values }: a parameterized set of values of a
-            // type (X.683), kept and read where it is used.
-            if (module.types.containsKey(first.text) ||
-                module.classes.containsKey(first.text) ||
-                module._parameterized.containsKey(first.text) ||
-                pending(first.text)) {
-              throw _error('${first.text} is defined twice.', first);
-            }
-            final valueSet = _ParameterizedType(first.text, module, parameters, _pos);
-            valueSet.isValueSet = true;
-            valueSet.line = first.line;
-            valueSet.column = first.column;
-            module._parameterized[first.text] = valueSet;
-            module._unsupportedNames.add(first.text); // without parameters, it is not a type
-            _skipDefinition(start, () => _parseValueSetType());
-            return;
-          }
-          if (parameters == null || !_accept('::=')) {
-            _pos = start;
-            throw _UnsupportedAssignment(
-                'Parameterized assignment ${first.text} is not supported: skipped.');
-          }
-          if (_peek().isText('CLASS')) {
-            // NAME { parameters } ::= CLASS { ... }: kept, and read for the objects and the
-            // object sets that are of it.
-            if (module.classes.containsKey(first.text) ||
-                module.types.containsKey(first.text) ||
-                module._parameterizedClasses.containsKey(first.text) ||
-                module._parameterized.containsKey(first.text)) {
-              throw _error('${first.text} is defined twice.', first);
-            }
-            final parameterizedClass = _ParameterizedType(first.text, module, parameters, _pos);
-            parameterizedClass.line = first.line;
-            parameterizedClass.column = first.column;
-            module._parameterizedClasses[first.text] = parameterizedClass;
-            module._unsupportedNames.add(first.text); // not a type
-            _skipDefinition(start, () => _parseClass(first));
-            return;
-          }
-          if (module.types.containsKey(first.text) ||
-              module.classes.containsKey(first.text) ||
-              module._parameterized.containsKey(first.text) ||
-              pending(first.text)) {
-            throw _error('${first.text} is defined twice.', first);
-          }
-          module._parameterized[first.text] =
-              _ParameterizedType(first.text, module, parameters, _pos);
-          module._unsupportedNames.add(first.text); // without parameters, it is not a type
-          // To the end of the type: read once, with the parameters as plain names. If it is
-          // not understood, that is reported where the type is used.
-          _muted = true;
-          try {
-            _parseType();
-          } catch (ex) {
-            if (ex is! Asn1SchemaException) rethrow;
-            _nesting = 0;
-            _skipToNextAssignment(start);
-          } finally {
-            _muted = false;
-          }
-          return;
-        }
-        // Name GOVERNOR ::= { ... }, Name Module.GOVERNOR ::= { ... }: an object set, if the
-        // governor is a class. Known when the modules are resolved.
-        final after =
-            _peek(1).isTypeReference && _peek(2).isText('.') && _peek(3).isTypeReference ? 4 : 2;
-        if (_peek(1).isTypeReference && _peek(after).isText('::=')) {
-          if (!_peek(after + 1).isText('{')) {
-            throw _UnsupportedAssignment(
-                'Information object (set) ${first.text} is not supported: skipped.');
-          }
-          if (module.types.containsKey(first.text) ||
-              module.classes.containsKey(first.text) ||
-              pending(first.text)) {
-            throw _error('${first.text} is defined twice.', first);
-          }
-          final governor = _peek(after - 1).text;
-          final governorModule = after == 4 ? _peek(1).text : null;
-          _pos += after + 1;
-          module._pendingSets.add(
-              _PendingSet(first.text, governor, governorModule, _pos, first.line, first.column));
-          module._pendingSetNames.add(first.text);
-          module._unsupportedNames.add(first.text); // not a type either
-          _skipBalanced('{', '}');
-          return;
-        }
-        if (_peek(1).isTypeReference && _peek(2).isText('{')) {
-          // Name CLASS{...} ::= { ... }: an object set of a parameterized class, if CLASS is one.
-          var close = _pos + 2;
-          for (var depth = 0; close < tokens.length; close++) {
-            if (tokens[close].isText('{')) {
-              depth++;
-            } else if (tokens[close].isText('}') && --depth == 0) {
-              break;
-            }
-          }
-          if (close + 2 < tokens.length &&
-              tokens[close + 1].isText('::=') &&
-              tokens[close + 2].isText('{') &&
-              !module.types.containsKey(first.text) &&
-              !module.classes.containsKey(first.text) &&
-              !pending(first.text)) {
-            final set =
-                _PendingSet(first.text, _peek(1).text, null, close + 2, first.line, first.column);
-            set.governorArguments = _pos + 2;
-            module._pendingSets.add(set);
-            module._pendingSetNames.add(first.text);
-            module._unsupportedNames.add(first.text);
-            _pos = close + 2;
-            _skipBalanced('{', '}');
-            return;
-          }
-        }
-        if (_isValueSetOfType()) {
-          // Name OBJECT IDENTIFIER ::= { a | b, ... }: a set of values of a type (X.680 16.6).
-          _pos++;
-          final subtype = _parseValueSetType();
-          subtype.name = first.text;
-          _addType(first, subtype);
-          return;
-        }
-        throw _error('Expected "::=" after $first, found ${_peek(1)}.', _peek(1));
+        _parseUpperCaseAssignment(first, start);
+      } else if (first.isValueReference) {
+        _parseLowerCaseAssignment(first, start);
+      } else {
+        throw _error('Expected an assignment, found $first.', first);
       }
-      if (first.isValueReference) {
-        if (_peek(1).isText('{')) {
-          // name { parameters } CLASS ::= { ... }: a parameterized object, kept and read where it is used.
-          _pos++;
-          final parameters = _parseParameters();
-          if (parameters != null && _tryParameterizedObjects(first, parameters, false)) {
-            return;
-          }
-          if (parameters != null && _tryParameterizedValue(first, parameters, start)) {
-            return;
-          }
-          _pos = start;
-          throw _UnsupportedAssignment(
-              'Parameterized assignment ${first.text} is not supported: skipped.');
-        }
-        _next();
-        final type = _parseType();
-        _expect('::=');
-        final bodyStart =
-            type.kind == Asn1TypeKind.reference && type.tag == null && _peek().isText('{')
-                ? _pos
-                : -1;
-        final value = _parseValueOrUse();
-        if (module.values.containsKey(first.text)) {
-          throw _error('Value ${first.text} is defined twice.', first);
-        }
-        final assignment = Asn1ValueAssignment._(first.text, type, value, module);
-        assignment._bodyStart = bodyStart;
-        module.values[first.text] = assignment;
-        return;
-      }
-      throw _error('Expected an assignment, found $first.', first);
     } on _UnsupportedAssignment catch (unsupported) {
       _warn(unsupported.message, first);
       module._unsupportedNames.add(first.text);
       _skipToNextAssignment(start);
     }
+  }
+
+  /// True if the name is one of an object set still to be read.
+  bool _isPendingSet(String name) => _module!._pendingSetNames.contains(name);
+
+  /// True if the name is already taken by a type, a class, a parameterized type or an object set.
+  bool _isTypeNameTaken(String name) {
+    final module = _module!;
+    return module.types.containsKey(name) ||
+        module.classes.containsKey(name) ||
+        module._parameterized.containsKey(name) ||
+        _isPendingSet(name);
+  }
+
+  /// An assignment whose name starts with an upper-case letter: a type, a class, an object set.
+  void _parseUpperCaseAssignment(_Token first, int start) {
+    if (_peek(1).isText('::=')) {
+      _pos += 2;
+      _parseTypeOrClassAssignment(first);
+      return;
+    }
+    if (_peek(1).isText('MACRO')) {
+      _skipMacro(first);
+      return;
+    }
+    if (_peek(1).isText('{')) {
+      _parseParameterizedAssignment(first, start);
+      return;
+    }
+    if (_tryObjectSetAssignment(first) || _tryParameterizedClassSet(first)) {
+      return;
+    }
+    if (_isValueSetOfType()) {
+      // Name OBJECT IDENTIFIER ::= { a | b, ... }: a set of values of a type (X.680 16.6).
+      _pos++;
+      final subtype = _parseValueSetType();
+      subtype.name = first.text;
+      _addType(first, subtype);
+      return;
+    }
+    throw _error('Expected "::=" after $first, found ${_peek(1)}.', _peek(1));
+  }
+
+  /// After Name "::=": a class, or a type.
+  void _parseTypeOrClassAssignment(_Token first) {
+    if (_peek().isText('CLASS')) {
+      _parseClassAssignment(first);
+      return;
+    }
+    final type = _parseType();
+    type.name = first.text;
+    _addType(first, type);
+  }
+
+  /// After Name "::=": CLASS { ... }, an information object class.
+  void _parseClassAssignment(_Token first) {
+    final module = _module!;
+    Asn1Class parsed;
+    try {
+      parsed = _parseClass(first);
+    } catch (ex) {
+      if (ex is! Asn1SchemaException) rethrow;
+      // A form of class definition that is not understood: the module is still read.
+      _syntaxHalf = 0;
+      throw _UnsupportedAssignment(
+          'Information object class ${first.text} is not supported (${_trimEnd(ex.message, '.')}): skipped.');
+    }
+    if (module.classes.containsKey(first.text) || module.types.containsKey(first.text)) {
+      throw _error('${first.text} is defined twice.', first);
+    }
+    module.classes[first.text] = parsed;
+    // Not a type: where it is written as one, it stands for an open type.
+    module._unsupportedNames.add(first.text);
+  }
+
+  /// Name { parameters } ...: a parameterized type, class, set of values or object set.
+  void _parseParameterizedAssignment(_Token first, int start) {
+    // Name { parameters } ::= Type: kept, and read where it is used.
+    _pos++;
+    final parameters = _parseParameters();
+    if (parameters != null && _tryParameterizedObjects(first, parameters, true)) {
+      return;
+    }
+    if (parameters != null && !_peek().isText('::=') && _isValueSetOfType(0)) {
+      _keepParameterizedValueSet(first, parameters, start);
+      return;
+    }
+    if (parameters == null || !_accept('::=')) {
+      _pos = start;
+      throw _UnsupportedAssignment(
+          'Parameterized assignment ${first.text} is not supported: skipped.');
+    }
+    if (_peek().isText('CLASS')) {
+      _keepParameterizedClass(first, parameters, start);
+      return;
+    }
+    _keepParameterizedType(first, parameters, start);
+  }
+
+  /// Name { parameters } Type ::= { values }: a parameterized set of values of a type (X.683),
+  /// kept and read where it is used.
+  void _keepParameterizedValueSet(_Token first, List<_Parameter> parameters, int start) {
+    final module = _module!;
+    if (_isTypeNameTaken(first.text)) {
+      throw _error('${first.text} is defined twice.', first);
+    }
+    final valueSet = _ParameterizedType(first.text, module, parameters, _pos);
+    valueSet.isValueSet = true;
+    valueSet.line = first.line;
+    valueSet.column = first.column;
+    module._parameterized[first.text] = valueSet;
+    module._unsupportedNames.add(first.text); // without parameters, it is not a type
+    _skipDefinition(start, () => _parseValueSetType());
+  }
+
+  /// NAME { parameters } ::= CLASS { ... }: kept, and read for the objects and the object sets
+  /// that are of it.
+  void _keepParameterizedClass(_Token first, List<_Parameter> parameters, int start) {
+    final module = _module!;
+    if (module.classes.containsKey(first.text) ||
+        module.types.containsKey(first.text) ||
+        module._parameterizedClasses.containsKey(first.text) ||
+        module._parameterized.containsKey(first.text)) {
+      throw _error('${first.text} is defined twice.', first);
+    }
+    final parameterizedClass = _ParameterizedType(first.text, module, parameters, _pos);
+    parameterizedClass.line = first.line;
+    parameterizedClass.column = first.column;
+    module._parameterizedClasses[first.text] = parameterizedClass;
+    module._unsupportedNames.add(first.text); // not a type
+    _skipDefinition(start, () => _parseClass(first));
+  }
+
+  /// Name { parameters } ::= Type: kept, and read where it is used.
+  void _keepParameterizedType(_Token first, List<_Parameter> parameters, int start) {
+    final module = _module!;
+    if (_isTypeNameTaken(first.text)) {
+      throw _error('${first.text} is defined twice.', first);
+    }
+    module._parameterized[first.text] = _ParameterizedType(first.text, module, parameters, _pos);
+    module._unsupportedNames.add(first.text); // without parameters, it is not a type
+    // To the end of the type: read once, with the parameters as plain names. If it is
+    // not understood, that is reported where the type is used.
+    _muted = true;
+    try {
+      _parseType();
+    } catch (ex) {
+      if (ex is! Asn1SchemaException) rethrow;
+      _nesting = 0;
+      _skipToNextAssignment(start);
+    } finally {
+      _muted = false;
+    }
+  }
+
+  /// Name GOVERNOR ::= { ... }, Name Module.GOVERNOR ::= { ... }: an object set, if the governor
+  /// is a class. Known when the modules are resolved. False if what follows is something else.
+  bool _tryObjectSetAssignment(_Token first) {
+    final module = _module!;
+    final after =
+        _peek(1).isTypeReference && _peek(2).isText('.') && _peek(3).isTypeReference ? 4 : 2;
+    if (!_peek(1).isTypeReference || !_peek(after).isText('::=')) {
+      return false;
+    }
+    if (!_peek(after + 1).isText('{')) {
+      throw _UnsupportedAssignment(
+          'Information object (set) ${first.text} is not supported: skipped.');
+    }
+    if (module.types.containsKey(first.text) ||
+        module.classes.containsKey(first.text) ||
+        _isPendingSet(first.text)) {
+      throw _error('${first.text} is defined twice.', first);
+    }
+    final governor = _peek(after - 1).text;
+    final governorModule = after == 4 ? _peek(1).text : null;
+    _pos += after + 1;
+    module._pendingSets
+        .add(_PendingSet(first.text, governor, governorModule, _pos, first.line, first.column));
+    module._pendingSetNames.add(first.text);
+    module._unsupportedNames.add(first.text); // not a type either
+    _skipBalanced('{', '}');
+    return true;
+  }
+
+  /// Name CLASS{...} ::= { ... }: an object set of a parameterized class, if CLASS is one. False
+  /// if what follows is something else.
+  bool _tryParameterizedClassSet(_Token first) {
+    if (!_peek(1).isTypeReference || !_peek(2).isText('{')) {
+      return false;
+    }
+    final module = _module!;
+    final tokens = _tokens;
+    final close = _closingBraceFrom(_pos + 2);
+    if (close + 2 >= tokens.length ||
+        !tokens[close + 1].isText('::=') ||
+        !tokens[close + 2].isText('{') ||
+        module.types.containsKey(first.text) ||
+        module.classes.containsKey(first.text) ||
+        _isPendingSet(first.text)) {
+      return false;
+    }
+    final set = _PendingSet(first.text, _peek(1).text, null, close + 2, first.line, first.column);
+    set.governorArguments = _pos + 2;
+    module._pendingSets.add(set);
+    module._pendingSetNames.add(first.text);
+    module._unsupportedNames.add(first.text);
+    _pos = close + 2;
+    _skipBalanced('{', '}');
+    return true;
+  }
+
+  /// The position of the "}" that closes the "{" at the given position; past the end if none.
+  int _closingBraceFrom(int open) {
+    final tokens = _tokens;
+    var close = open;
+    for (var depth = 0; close < tokens.length; close++) {
+      if (tokens[close].isText('{')) {
+        depth++;
+      } else if (tokens[close].isText('}') && --depth == 0) {
+        break;
+      }
+    }
+    return close;
+  }
+
+  /// An assignment whose name starts with a lower-case letter: a value, or an object.
+  void _parseLowerCaseAssignment(_Token first, int start) {
+    final module = _module!;
+    if (_peek(1).isText('{')) {
+      _parseParameterizedLowerCase(first, start);
+      return;
+    }
+    _next();
+    final type = _parseType();
+    _expect('::=');
+    final bodyStart =
+        type.kind == Asn1TypeKind.reference && type.tag == null && _peek().isText('{') ? _pos : -1;
+    final value = _parseValueOrUse();
+    if (module.values.containsKey(first.text)) {
+      throw _error('Value ${first.text} is defined twice.', first);
+    }
+    final assignment = Asn1ValueAssignment._(first.text, type, value, module);
+    assignment._bodyStart = bodyStart;
+    module.values[first.text] = assignment;
+  }
+
+  /// name { parameters } CLASS ::= { ... }: a parameterized object, kept and read where it is
+  /// used; or a parameterized value.
+  void _parseParameterizedLowerCase(_Token first, int start) {
+    _pos++;
+    final parameters = _parseParameters();
+    if (parameters != null && _tryParameterizedObjects(first, parameters, false)) {
+      return;
+    }
+    if (parameters != null && _tryParameterizedValue(first, parameters, start)) {
+      return;
+    }
+    _pos = start;
+    throw _UnsupportedAssignment(
+        'Parameterized assignment ${first.text} is not supported: skipped.');
   }
 
   /// Reads a definition that is kept as it is, only to find where it ends: nothing is reported. If
@@ -604,24 +697,11 @@ class _Parser {
         _peek().isText('OPTIONAL') ||
         _peek().isText('DEFAULT');
     if (upper && ends) {
-      // &Type [OPTIONAL | DEFAULT Type]
-      if (_accept('OPTIONAL')) {
-        field.isOptional = true;
-      } else if (_accept('DEFAULT')) {
-        field.hasDefault = true;
-        field.defaultType = _parseType();
-      }
+      _parseTypeFieldDefault(field);
       return field;
     }
     if (_peek().isText('&')) {
-      // The type is the one held by another field: &value &Type, &Values &Type.
-      field.kind = upper ? Asn1FieldKind.variableTypeValueSet : Asn1FieldKind.variableTypeValue;
-      var path = '';
-      do {
-        _expect('&');
-        path += (path.isNotEmpty ? '.&' : '&') + _expectIdentifier('a field name').text;
-      } while (_accept('.'));
-      field.typeField = path;
+      _parseFieldOfVariableType(field, upper);
     } else {
       // A type, or the name of a class: which one is known when the modules are resolved.
       field.kind = upper ? Asn1FieldKind.valueSet : Asn1FieldKind.fixedTypeValue;
@@ -630,6 +710,33 @@ class _Parser {
         field.isUnique = true;
       }
     }
+    _parseFieldDefault(field, upper);
+    return field;
+  }
+
+  /// &Type [OPTIONAL | DEFAULT Type]
+  void _parseTypeFieldDefault(Asn1ClassField field) {
+    if (_accept('OPTIONAL')) {
+      field.isOptional = true;
+    } else if (_accept('DEFAULT')) {
+      field.hasDefault = true;
+      field.defaultType = _parseType();
+    }
+  }
+
+  /// The type is the one held by another field: &value &Type, &Values &Type.
+  void _parseFieldOfVariableType(Asn1ClassField field, bool upper) {
+    field.kind = upper ? Asn1FieldKind.variableTypeValueSet : Asn1FieldKind.variableTypeValue;
+    var path = '';
+    do {
+      _expect('&');
+      path += (path.isNotEmpty ? '.&' : '&') + _expectIdentifier('a field name').text;
+    } while (_accept('.'));
+    field.typeField = path;
+  }
+
+  /// OPTIONAL or DEFAULT after a field that holds values, objects or sets.
+  void _parseFieldDefault(Asn1ClassField field, bool upper) {
     if (_accept('OPTIONAL')) {
       field.isOptional = true;
     } else if (_accept('DEFAULT')) {
@@ -641,7 +748,6 @@ class _Parser {
         field.defaultValue = _parseValue();
       }
     }
-    return field;
   }
 
   // "[[" and "]]" are single tokens for the lexer (version brackets); in a WITH SYNTAX they are
@@ -1001,63 +1107,87 @@ class _Parser {
 
   /// "{" Name | Governor ":" name, ... "}". Null if the list is not understood.
   List<_Parameter>? _parseParameters() {
-    final tokens = _tokens;
     if (!_accept('{')) {
       return null;
     }
     final List<_Parameter> list = [];
     do {
       final from = _pos;
-      var colon = -1;
-      var depth = 0;
-      for (;;) {
-        final t = _peek();
-        if (t.kind == _TokenKind.endOfText) {
-          return null;
-        }
-        if (depth == 0 && (t.isText(',') || t.isText('}'))) {
-          break;
-        }
-        if (t.isText('{') || t.isText('(')) {
-          depth++;
-        } else if (t.isText('}') || t.isText(')')) {
-          depth--;
-        } else if (depth == 0 && t.isText(':') && colon < 0) {
-          colon = _pos;
-        }
-        _pos++;
-      }
-      final nameAt = _pos - 1;
-      if (nameAt < from ||
-          tokens[nameAt].kind != _TokenKind.identifier ||
-          list.any((p) => p.name == tokens[nameAt].text)) {
+      final colon = _skipParameter();
+      if (colon == null) {
         return null;
       }
-      final name = tokens[nameAt].text;
-      if (colon < 0) {
-        if (nameAt != from) {
-          return null;
-        }
-        list.add(_Parameter(name, false, null, null));
-      } else {
-        if (colon != nameAt - 1 || colon == from) {
-          return null;
-        }
-        String? governor;
-        String? governorModule;
-        if (colon - from == 1 && tokens[from].isTypeReference) {
-          governor = tokens[from].text;
-        } else if (colon - from == 3 &&
-            tokens[from].isTypeReference &&
-            tokens[from + 1].isText('.') &&
-            tokens[from + 2].isTypeReference) {
-          governorModule = tokens[from].text;
-          governor = tokens[from + 2].text;
-        }
-        list.add(_Parameter(name, true, governor, governorModule));
+      final parameter = _parameterBetween(from, colon, list);
+      if (parameter == null) {
+        return null;
       }
+      list.add(parameter);
     } while (_accept(','));
     return _accept('}') ? list : null;
+  }
+
+  /// True for "{" or "(".
+  static bool _opensGroup(_Token t) => t.isText('{') || t.isText('(');
+
+  /// True for "}" or ")".
+  static bool _closesGroup(_Token t) => t.isText('}') || t.isText(')');
+
+  /// True for "," or "}": what ends an item of a list in braces.
+  static bool _endsListItem(_Token t) => t.isText(',') || t.isText('}');
+
+  /// Moves to the end of a parameter: the position of its ":", -1 if it has none, null if the
+  /// text ends first.
+  int? _skipParameter() {
+    var colon = -1;
+    var depth = 0;
+    for (;;) {
+      final t = _peek();
+      if (t.kind == _TokenKind.endOfText) {
+        return null;
+      }
+      if (depth == 0 && _endsListItem(t)) {
+        return colon;
+      }
+      if (_opensGroup(t)) {
+        depth++;
+      } else if (_closesGroup(t)) {
+        depth--;
+      } else if (depth == 0 && t.isText(':') && colon < 0) {
+        colon = _pos;
+      }
+      _pos++;
+    }
+  }
+
+  /// The parameter written from the given position to the current one, with its ":" at colon;
+  /// null if it is not understood, or has the name of one in the list.
+  _Parameter? _parameterBetween(int from, int colon, List<_Parameter> list) {
+    final tokens = _tokens;
+    final nameAt = _pos - 1;
+    if (nameAt < from ||
+        tokens[nameAt].kind != _TokenKind.identifier ||
+        list.any((p) => p.name == tokens[nameAt].text)) {
+      return null;
+    }
+    final name = tokens[nameAt].text;
+    if (colon < 0) {
+      return nameAt != from ? null : _Parameter(name, false, null, null);
+    }
+    if (colon != nameAt - 1 || colon == from) {
+      return null;
+    }
+    String? governor;
+    String? governorModule;
+    if (colon - from == 1 && tokens[from].isTypeReference) {
+      governor = tokens[from].text;
+    } else if (colon - from == 3 &&
+        tokens[from].isTypeReference &&
+        tokens[from + 1].isText('.') &&
+        tokens[from + 2].isTypeReference) {
+      governorModule = tokens[from].text;
+      governor = tokens[from + 2].text;
+    }
+    return _Parameter(name, true, governor, governorModule);
   }
 
   /// "{" what is given for each parameter "}", where a parameterized type is used.
@@ -1091,76 +1221,21 @@ class _Parser {
       final from = _pos;
       final t = _peek();
       final argument = _Argument();
-      String? valueSet;
       var kind = kinds[i];
       var objectClass = classes[i];
       // Name{CLASS, CLASS:Set}: the parameter is governed by an earlier one, which stands for
       // a class. The class is the one given for it.
-      final governor = parameter.governor != null && parameter.governorModule == null
-          ? parameters.indexWhere((p) => p.name == parameter.governor)
-          : -1;
-      if (governor >= 0 && governor < i && list[governor].objectClass != null) {
-        objectClass = list[governor].objectClass;
+      final governing = _governingClass(parameters, i, list);
+      if (governing != null) {
+        objectClass = governing;
         kind = _isLower(parameter.name[0]) ? _ParameterKind.object : _ParameterKind.objectSet;
-      } else if (kind == _ParameterKind.type && t.isTypeReference) {
-        // A name in capital letters alone stands for a type or for a class: here a class is given.
-        final qualified = _peek(1).isText('.') && _peek(2).isTypeReference;
-        final after = _peek(qualified ? 3 : 1);
-        if (after.isText(',') || after.isText('}')) {
-          final given = classOf(qualified ? _peek(2).text : t.text, qualified ? t.text : null);
-          if (given != null) {
-            _pos += qualified ? 3 : 1;
-            argument.objectClass = given;
-            kind = _ParameterKind.classKind;
-          }
-        }
+      } else if (kind == _ParameterKind.type &&
+          t.isTypeReference &&
+          _acceptClassArgument(t, argument, classOf)) {
+        kind = _ParameterKind.classKind;
       }
-      switch (kind) {
-        case _ParameterKind.classKind:
-          break;
-        case _ParameterKind.type:
-          argument.type = _parseType();
-          break;
-        case _ParameterKind.value:
-          argument.value = _parseValueOrUse();
-          break;
-        case _ParameterKind.object:
-          {
-            final known = _environment?[t.text];
-            if (t.isText('{')) {
-              argument.object = _parseObjectDefinition(null, objectClass!);
-            } else if (known != null && known.object != null) {
-              _pos++;
-              argument.object = known.object;
-            } else {
-              argument._reference = _parseObjectReference(true);
-            }
-            break;
-          }
-        case _ParameterKind.objectSet:
-          if (!t.isText('{')) {
-            throw _error('Expected an object set in braces for ${parameter.name}, found $t.', t);
-          }
-          argument.objectSet = _parseObjectSetDefinition(null, objectClass!);
-          break;
-        case _ParameterKind.valueSet:
-          if (!t.isText('{')) {
-            throw _error('Expected a set of values in braces for ${parameter.name}, found $t.', t);
-          }
-          valueSet = _parseConstraintText('{', '}');
-          break;
-        default:
-          throw _error('The kind of the parameter ${parameter.name} is not supported.', open);
-      }
-      // An object set, without its braces: where the parameter is written, it is in braces.
-      final inner = kind == _ParameterKind.objectSet ? 1 : 0;
-      argument.text =
-          _tokens.sublist(from + inner, _pos - inner).map((t) => _tokenText(t)).join(' ');
-      if (valueSet != null) {
-        // A set of values: where the parameter is written, in a constraint, it is the set in
-        // parentheses.
-        argument.text = '(${valueSet.substring(1, valueSet.length - 1).trim()})';
-      }
+      final valueSet = _parseArgumentOfKind(kind, parameter, objectClass, argument, open);
+      _setArgumentText(argument, from, kind, valueSet);
       list.add(argument);
     }
     if (!_peek().isText('}')) {
@@ -1169,12 +1244,97 @@ class _Parser {
     return list;
   }
 
+  /// The class given for the earlier parameter that governs the one at the index; null if none.
+  Asn1Class? _governingClass(List<_Parameter> parameters, int index, List<_Argument> given) {
+    final parameter = parameters[index];
+    if (parameter.governor == null || parameter.governorModule != null) {
+      return null;
+    }
+    final governor = parameters.indexWhere((p) => p.name == parameter.governor);
+    return governor >= 0 && governor < index ? given[governor].objectClass : null;
+  }
+
+  /// A name in capital letters alone stands for a type or for a class: true, with the class
+  /// taken as the argument, if a class is given here.
+  bool _acceptClassArgument(
+      _Token t, _Argument argument, Asn1Class? Function(String name, String? module) classOf) {
+    final qualified = _peek(1).isText('.') && _peek(2).isTypeReference;
+    final after = _peek(qualified ? 3 : 1);
+    if (!after.isText(',') && !after.isText('}')) {
+      return false;
+    }
+    final given = classOf(qualified ? _peek(2).text : t.text, qualified ? t.text : null);
+    if (given == null) {
+      return false;
+    }
+    _pos += qualified ? 3 : 1;
+    argument.objectClass = given;
+    return true;
+  }
+
+  /// Reads what is given for a parameter of the given kind; the text of a set of values, if it
+  /// is one, and null otherwise.
+  String? _parseArgumentOfKind(_ParameterKind kind, _Parameter parameter, Asn1Class? objectClass,
+      _Argument argument, _Token open) {
+    final t = _peek();
+    switch (kind) {
+      case _ParameterKind.classKind:
+        break;
+      case _ParameterKind.type:
+        argument.type = _parseType();
+        break;
+      case _ParameterKind.value:
+        argument.value = _parseValueOrUse();
+        break;
+      case _ParameterKind.object:
+        _parseObjectArgument(t, argument, objectClass);
+        break;
+      case _ParameterKind.objectSet:
+        if (!t.isText('{')) {
+          throw _error('Expected an object set in braces for ${parameter.name}, found $t.', t);
+        }
+        argument.objectSet = _parseObjectSetDefinition(null, objectClass!);
+        break;
+      case _ParameterKind.valueSet:
+        if (!t.isText('{')) {
+          throw _error('Expected a set of values in braces for ${parameter.name}, found $t.', t);
+        }
+        return _parseConstraintText('{', '}');
+      default:
+        throw _error('The kind of the parameter ${parameter.name} is not supported.', open);
+    }
+    return null;
+  }
+
+  /// An object given for a parameter: written in braces, a parameter itself, or a reference.
+  void _parseObjectArgument(_Token t, _Argument argument, Asn1Class? objectClass) {
+    final known = _environment?[t.text];
+    if (t.isText('{')) {
+      argument.object = _parseObjectDefinition(null, objectClass!);
+    } else if (known != null && known.object != null) {
+      _pos++;
+      argument.object = known.object;
+    } else {
+      argument._reference = _parseObjectReference(true);
+    }
+  }
+
+  /// The text of an argument: its tokens from the given position, as they stand where the
+  /// parameter is written.
+  void _setArgumentText(_Argument argument, int from, _ParameterKind kind, String? valueSet) {
+    // An object set, without its braces: where the parameter is written, it is in braces.
+    final inner = kind == _ParameterKind.objectSet ? 1 : 0;
+    argument.text = _tokens.sublist(from + inner, _pos - inner).map((t) => _tokenText(t)).join(' ');
+    if (valueSet != null) {
+      // A set of values: where the parameter is written, in a constraint, it is the set in
+      // parentheses.
+      argument.text = '(${valueSet.substring(1, valueSet.length - 1).trim()})';
+    }
+  }
+
   void _addType(_Token name, Asn1Type type) {
     final module = _module!;
-    if (module.types.containsKey(name.text) ||
-        module.classes.containsKey(name.text) ||
-        module._parameterized.containsKey(name.text) ||
-        module._pendingSetNames.contains(name.text)) {
+    if (_isTypeNameTaken(name.text)) {
       throw _error('Type ${name.text} is defined twice.', name);
     }
     module.types[name.text] = type;
@@ -1207,52 +1367,73 @@ class _Parser {
         _pos = i;
         return;
       }
-      if (t.isText('{') || t.isText('(') || t.isText('[')) {
+      if (_opensBracket(t)) {
         depth++;
-      } else if (t.isText('}') || t.isText(')') || t.isText(']')) {
+      } else if (_closesBracket(t)) {
         depth = math.max(0, depth - 1);
       } else if (depth == 0 && t.isText('END') && ownAssignment >= 0) {
         _pos = i;
         return;
       } else if (depth == 0 && t.isText('::=')) {
-        if (ownAssignment < 0) {
-          ownAssignment = i;
-          continue;
+        if (ownAssignment >= 0) {
+          _pos = _leftSideStart(i, ownAssignment);
+          return;
         }
-        // Back to the start of the left side: over a parameter list, then to the line start,
-        // never before the end of the assignment being skipped.
-        var k = i - 1;
-        if (tokens[k].isText('}')) {
-          var braces = 0;
-          for (; k > ownAssignment; k--) {
-            if (tokens[k].isText('}')) {
-              braces++;
-            } else if (tokens[k].isText('{') && --braces == 0) {
-              break;
-            }
-          }
-          k--;
-        }
-        var lineStart = k;
-        while (lineStart > ownAssignment + 1 && !tokens[lineStart].firstOnLine) {
-          lineStart--;
-        }
-        if (tokens[lineStart].firstOnLine && lineStart > ownAssignment) {
-          _pos = lineStart;
-        } else {
-          // Same line as the skipped assignment: "name Type ::=" or "Name ::=".
-          _pos = k > ownAssignment + 1 &&
-                  tokens[k].isTypeReference &&
-                  tokens[k - 1].kind == _TokenKind.identifier
-              ? k - 1
-              : k;
-        }
-        // Never back into the skipped assignment, or it would be read again without end:
-        // a "}" before "::=" with no "{" of its own takes k there.
-        if (_pos <= ownAssignment) _pos = math.max(i - 1, ownAssignment + 1);
-        return;
+        ownAssignment = i;
       }
     }
+  }
+
+  /// True for "{", "(" or "[".
+  static bool _opensBracket(_Token t) => t.isText('{') || t.isText('(') || t.isText('[');
+
+  /// True for "}", ")" or "]".
+  static bool _closesBracket(_Token t) => t.isText('}') || t.isText(')') || t.isText(']');
+
+  /// Where the assignment with its "::=" at the given position starts, after the one being
+  /// skipped, which has its "::=" at ownAssignment.
+  int _leftSideStart(int assignment, int ownAssignment) {
+    final tokens = _tokens;
+    // Back to the start of the left side: over a parameter list, then to the line start,
+    // never before the end of the assignment being skipped.
+    var k = assignment - 1;
+    if (tokens[k].isText('}')) {
+      k = _openingBraceBefore(k, ownAssignment) - 1;
+    }
+    var lineStart = k;
+    while (lineStart > ownAssignment + 1 && !tokens[lineStart].firstOnLine) {
+      lineStart--;
+    }
+    int pos;
+    if (tokens[lineStart].firstOnLine && lineStart > ownAssignment) {
+      pos = lineStart;
+    } else {
+      // Same line as the skipped assignment: "name Type ::=" or "Name ::=".
+      pos = k > ownAssignment + 1 &&
+              tokens[k].isTypeReference &&
+              tokens[k - 1].kind == _TokenKind.identifier
+          ? k - 1
+          : k;
+    }
+    // Never back into the skipped assignment, or it would be read again without end:
+    // a "}" before "::=" with no "{" of its own takes k there.
+    return pos <= ownAssignment ? math.max(assignment - 1, ownAssignment + 1) : pos;
+  }
+
+  /// The position of the "{" that opens the "}" at the given position, looked for back to the
+  /// given limit, which is the answer if there is none.
+  int _openingBraceBefore(int close, int limit) {
+    final tokens = _tokens;
+    var k = close;
+    var braces = 0;
+    for (; k > limit; k--) {
+      if (tokens[k].isText('}')) {
+        braces++;
+      } else if (tokens[k].isText('{') && --braces == 0) {
+        break;
+      }
+    }
+    return k;
   }
 
   // ---------------------------------------------------------------
@@ -1326,34 +1507,7 @@ class _Parser {
     try {
       if (_peek(1).isText('{')) {
         _pos++;
-        final start = _pos;
-        _skipBalanced('{', '}');
-        List<_AtReference>? components;
-        if (_accept('{')) {
-          // {@component, ...}: the components that identify the object (X.682 10.7).
-          components = [];
-          do {
-            _expect('@');
-            var levels = 0;
-            while (_peek().kind == _TokenKind.symbol && _onlyDots(_peek().text)) {
-              levels += _next().text.length;
-            }
-            final path = [_expectIdentifier('a component name').text];
-            while (_accept('.')) {
-              path.add(_expectIdentifier('a component name').text);
-            }
-            components.add(_AtReference(levels, path));
-          } while (_accept(','));
-          _expect('}');
-        }
-        if (_peek().isText(')')) {
-          type._tableStart = start;
-          type._atComponents = components;
-          // The component, when it is one alone and of the same SEQUENCE or SET.
-          final only = components != null && components.length == 1 ? components[0] : null;
-          type.definedBy =
-              only != null && only.levels <= 1 && only.path.length == 1 ? only.path[0] : null;
-        }
+        _noteTableConstraint(type);
       } else if (_peek(1).isText('CONTAINING')) {
         _pos += 2;
         final contained = _parseType();
@@ -1368,6 +1522,42 @@ class _Parser {
     } finally {
       _pos = saved;
     }
+  }
+
+  /// A table constraint, from its "{": the object set, and the components that identify the
+  /// object, are noted in the type if nothing else is in the constraint.
+  void _noteTableConstraint(Asn1Type type) {
+    final start = _pos;
+    _skipBalanced('{', '}');
+    final components = _accept('{') ? _parseAtComponents() : null;
+    if (_peek().isText(')')) {
+      type._tableStart = start;
+      type._atComponents = components;
+      // The component, when it is one alone and of the same SEQUENCE or SET.
+      final only = components != null && components.length == 1 ? components[0] : null;
+      type.definedBy =
+          only != null && only.levels <= 1 && only.path.length == 1 ? only.path[0] : null;
+    }
+  }
+
+  /// The "@component, ..." list of a table constraint, after its "{": the components that
+  /// identify the object (X.682 10.7).
+  List<_AtReference> _parseAtComponents() {
+    final List<_AtReference> components = [];
+    do {
+      _expect('@');
+      var levels = 0;
+      while (_peek().kind == _TokenKind.symbol && _onlyDots(_peek().text)) {
+        levels += _next().text.length;
+      }
+      final path = [_expectIdentifier('a component name').text];
+      while (_accept('.')) {
+        path.add(_expectIdentifier('a component name').text);
+      }
+      components.add(_AtReference(levels, path));
+    } while (_accept(','));
+    _expect('}');
+    return components;
   }
 
   Tag _parseTag() {
@@ -1408,35 +1598,48 @@ class _Parser {
     if (t.kind != _TokenKind.identifier) {
       throw _error('Expected a type, found $t.', t);
     }
+    final builtin = _parseBuiltinType(t);
+    if (builtin != null) {
+      return builtin;
+    }
+    if (t.isValueReference && _peek(1).isText('<')) {
+      // Selection type: identifier < Type (X.680 30). The type of that alternative of the
+      // CHOICE, known when the modules are resolved.
+      _next();
+      _next();
+      final choice = _parseType();
+      final selected = _newType(Asn1TypeKind.reference, t);
+      selected.referenceName = '${t.text} < $choice';
+      selected._selection = t.text;
+      selected._selectionOf = choice;
+      return selected;
+    }
+    if (!t.isTypeReference) {
+      throw _error('Expected a type, found $t.', t);
+    }
+    _next();
+    return _parseReferencedType(t);
+  }
+
+  /// A type that starts with a keyword; null if the token is not the keyword of a type.
+  Asn1Type? _parseBuiltinType(_Token t) {
     switch (t.text) {
       case 'BOOLEAN':
-        _next();
-        return _newType(Asn1TypeKind.boolean, t, UniversalTypes.boolean);
+        return _parseKeywordType(t, Asn1TypeKind.boolean, UniversalTypes.boolean);
       case 'NULL':
-        _next();
-        return _newType(Asn1TypeKind.asn1Null, t, UniversalTypes.asn1Null);
+        return _parseKeywordType(t, Asn1TypeKind.asn1Null, UniversalTypes.asn1Null);
       case 'REAL':
-        _next();
-        return _newType(Asn1TypeKind.real, t, UniversalTypes.real);
+        return _parseKeywordType(t, Asn1TypeKind.real, UniversalTypes.real);
       case 'EXTERNAL':
-        _next();
-        return _newType(Asn1TypeKind.other, t, UniversalTypes.external);
+        return _parseKeywordType(t, Asn1TypeKind.other, UniversalTypes.external);
       case 'RELATIVE-OID':
-        _next();
-        return _newType(Asn1TypeKind.relativeOid, t, UniversalTypes.relativeOid);
+        return _parseKeywordType(t, Asn1TypeKind.relativeOid, UniversalTypes.relativeOid);
       case 'OID-IRI':
-        _next();
-        return _newType(Asn1TypeKind.other, t, UniversalTypes.oidIri);
+        return _parseKeywordType(t, Asn1TypeKind.other, UniversalTypes.oidIri);
       case 'RELATIVE-OID-IRI':
-        _next();
-        return _newType(Asn1TypeKind.other, t, UniversalTypes.relativeOidIri);
+        return _parseKeywordType(t, Asn1TypeKind.other, UniversalTypes.relativeOidIri);
       case 'INTEGER':
-        {
-          _next();
-          final type = _newType(Asn1TypeKind.integer, t, UniversalTypes.integer);
-          if (_peek().isText('{')) type.namedNumbers = _parseNamedNumbers(false, type);
-          return type;
-        }
+        return _parseTypeWithNames(t, Asn1TypeKind.integer, UniversalTypes.integer);
       case 'ENUMERATED':
         {
           _next();
@@ -1445,57 +1648,19 @@ class _Parser {
           return type;
         }
       case 'BIT':
-        {
-          _next();
-          _expect('STRING');
-          final type = _newType(Asn1TypeKind.bitString, t, UniversalTypes.bitString);
-          if (_peek().isText('{')) type.namedNumbers = _parseNamedNumbers(false, type);
-          return type;
-        }
+        return _parseTypeWithNames(t, Asn1TypeKind.bitString, UniversalTypes.bitString, 'STRING');
       case 'OCTET':
-        _next();
-        _expect('STRING');
-        return _newType(Asn1TypeKind.octetString, t, UniversalTypes.octetString);
+        return _parseKeywordType(t, Asn1TypeKind.octetString, UniversalTypes.octetString, 'STRING');
       case 'OBJECT':
-        _next();
-        _expect('IDENTIFIER');
-        return _newType(Asn1TypeKind.objectIdentifier, t, UniversalTypes.objectIdentifier);
+        return _parseKeywordType(
+            t, Asn1TypeKind.objectIdentifier, UniversalTypes.objectIdentifier, 'IDENTIFIER');
       case 'EMBEDDED':
-        _next();
-        _expect('PDV');
-        return _newType(Asn1TypeKind.other, t, UniversalTypes.embeddedPdv);
+        return _parseKeywordType(t, Asn1TypeKind.other, UniversalTypes.embeddedPdv, 'PDV');
       case 'CHARACTER':
-        _next();
-        _expect('STRING');
-        return _newType(Asn1TypeKind.other, t, UniversalTypes.characterString);
+        return _parseKeywordType(t, Asn1TypeKind.other, UniversalTypes.characterString, 'STRING');
       case 'SEQUENCE':
       case 'SET':
-        {
-          _next();
-          final sequence = t.text == 'SEQUENCE';
-          if (_peek().isText('{')) {
-            final type = _newType(sequence ? Asn1TypeKind.sequence : Asn1TypeKind.set, t,
-                sequence ? UniversalTypes.sequence : UniversalTypes.set);
-            _parseComponents(type, false);
-            return type;
-          }
-          // SEQUENCE OF, SEQUENCE SIZE (...) OF, SEQUENCE (SIZE (...)) OF.
-          String? constraint;
-          if (_accept('SIZE')) {
-            constraint = 'SIZE ${_parseConstraintText()}';
-          } else if (_peek().isText('(')) {
-            constraint = _parseConstraintText();
-          }
-          _expect('OF');
-          final of = _newType(sequence ? Asn1TypeKind.sequenceOf : Asn1TypeKind.setOf, t,
-              sequence ? UniversalTypes.sequence : UniversalTypes.set);
-          of.constraint = constraint;
-          if (_peek().isValueReference) {
-            of.elementName = _next().text;
-          }
-          of.elementType = _parseType();
-          return of;
-        }
+        return _parseSequenceOrSet(t);
       case 'CHOICE':
         {
           _next();
@@ -1514,85 +1679,129 @@ class _Parser {
           return type;
         }
       case 'INSTANCE':
-        {
-          _next();
-          _expect('OF');
-          // The class, written as a type would be. INSTANCE OF INSTANCE OF ... is a level each time.
-          _enter(t);
-          final Asn1Type named;
-          try {
-            named = _parseUntaggedType();
-          } finally {
-            _nesting--;
-          }
-          if (named.kind != Asn1TypeKind.reference ||
-              named.target != null ||
-              named._classReference != null) {
-            // INSTANCE OF INTEGER, INSTANCE OF SEQUENCE { ... }: X.681 annex C wants a class.
-            throw _error('INSTANCE OF needs an information object class: $named is a type.', t);
-          }
-          // X.681 annex C: INSTANCE OF CLASS is
-          // [UNIVERSAL 8] IMPLICIT SEQUENCE { type-id CLASS.&id, value [0] EXPLICIT CLASS.&Type },
-          // and a table constraint on it is on both components, the value identified by type-id.
-          Asn1Type field(String path) {
-            final type = _newType(Asn1TypeKind.openType, t);
-            type._classReference = named.referenceName;
-            type._classModule = named.referenceModule;
-            type._classFieldPath = path;
-            type._classArgumentsStart = named._argumentsStart; // INSTANCE OF CLASS{...}
-            type._instanceOf = named.toString();
-            return type;
-          }
-
-          final id = field('&id');
-          final value = field('&Type');
-          value.tag = Tag.context(0);
-          value._writtenTagMode = Asn1TagMode.explicit;
-          if (_peek().isText('(') && _peek(1).isText('{')) {
-            id._tableStart = value._tableStart = _pos + 1;
-            value.definedBy = 'type-id';
-            value._atComponents = [
-              _AtReference(1, ['type-id'])
-            ];
-          }
-          final instance = _newType(Asn1TypeKind.sequence, t, UniversalTypes.sequence);
-          instance._parsedComponents
-              .add(Asn1Component._('type-id', id, false, null, false, t.line, t.column));
-          instance._parsedComponents
-              .add(Asn1Component._('value', value, false, null, false, t.line, t.column));
-          instance.tag = Tag.universal(UniversalTypes.external);
-          instance._writtenTagMode = Asn1TagMode.implicit;
-          return instance;
-        }
+        return _parseInstanceOf(t);
       case 'CLASS':
         throw _UnsupportedAssignment('Information object classes are not supported: skipped.',
             _module?.name, t.line, t.column);
       default:
-        break;
+        return null;
     }
-    if (t.isValueReference && _peek(1).isText('<')) {
-      // Selection type: identifier < Type (X.680 30). The type of that alternative of the
-      // CHOICE, known when the modules are resolved.
-      _next();
-      _next();
-      final choice = _parseType();
-      final selected = _newType(Asn1TypeKind.reference, t);
-      selected.referenceName = '${t.text} < $choice';
-      selected._selection = t.text;
-      selected._selectionOf = choice;
-      return selected;
-    }
-    if (!t.isTypeReference) {
-      throw _error('Expected a type, found $t.', t);
-    }
+  }
+
+  /// A type written with one keyword, or with two: the second one is expected after the first.
+  Asn1Type _parseKeywordType(_Token t, Asn1TypeKind kind, UniversalTypes universal,
+      [String? second]) {
     _next();
+    if (second != null) {
+      _expect(second);
+    }
+    return _newType(kind, t, universal);
+  }
+
+  /// INTEGER or BIT STRING, with the named numbers or bits that can follow in braces.
+  Asn1Type _parseTypeWithNames(_Token t, Asn1TypeKind kind, UniversalTypes universal,
+      [String? second]) {
+    final type = _parseKeywordType(t, kind, universal, second);
+    if (_peek().isText('{')) type.namedNumbers = _parseNamedNumbers(false, type);
+    return type;
+  }
+
+  /// SEQUENCE or SET with components, or SEQUENCE OF and SET OF.
+  Asn1Type _parseSequenceOrSet(_Token t) {
+    _next();
+    final sequence = t.text == 'SEQUENCE';
+    final universal = sequence ? UniversalTypes.sequence : UniversalTypes.set;
+    if (_peek().isText('{')) {
+      final type = _newType(sequence ? Asn1TypeKind.sequence : Asn1TypeKind.set, t, universal);
+      _parseComponents(type, false);
+      return type;
+    }
+    // SEQUENCE OF, SEQUENCE SIZE (...) OF, SEQUENCE (SIZE (...)) OF.
+    String? constraint;
+    if (_accept('SIZE')) {
+      constraint = 'SIZE ${_parseConstraintText()}';
+    } else if (_peek().isText('(')) {
+      constraint = _parseConstraintText();
+    }
+    _expect('OF');
+    final of = _newType(sequence ? Asn1TypeKind.sequenceOf : Asn1TypeKind.setOf, t, universal);
+    of.constraint = constraint;
+    if (_peek().isValueReference) {
+      of.elementName = _next().text;
+    }
+    of.elementType = _parseType();
+    return of;
+  }
+
+  /// INSTANCE OF CLASS: the SEQUENCE it stands for (X.681 annex C).
+  Asn1Type _parseInstanceOf(_Token t) {
+    _next();
+    _expect('OF');
+    // The class, written as a type would be. INSTANCE OF INSTANCE OF ... is a level each time.
+    _enter(t);
+    final Asn1Type named;
+    try {
+      named = _parseUntaggedType();
+    } finally {
+      _nesting--;
+    }
+    if (named.kind != Asn1TypeKind.reference ||
+        named.target != null ||
+        named._classReference != null) {
+      // INSTANCE OF INTEGER, INSTANCE OF SEQUENCE { ... }: X.681 annex C wants a class.
+      throw _error('INSTANCE OF needs an information object class: $named is a type.', t);
+    }
+    // X.681 annex C: INSTANCE OF CLASS is
+    // [UNIVERSAL 8] IMPLICIT SEQUENCE { type-id CLASS.&id, value [0] EXPLICIT CLASS.&Type },
+    // and a table constraint on it is on both components, the value identified by type-id.
+    final id = _instanceOfField(t, named, '&id');
+    final value = _instanceOfField(t, named, '&Type');
+    value.tag = Tag.context(0);
+    value._writtenTagMode = Asn1TagMode.explicit;
+    if (_peek().isText('(') && _peek(1).isText('{')) {
+      id._tableStart = value._tableStart = _pos + 1;
+      value.definedBy = 'type-id';
+      value._atComponents = [
+        _AtReference(1, ['type-id'])
+      ];
+    }
+    final instance = _newType(Asn1TypeKind.sequence, t, UniversalTypes.sequence);
+    instance._parsedComponents
+        .add(Asn1Component._('type-id', id, false, null, false, t.line, t.column));
+    instance._parsedComponents
+        .add(Asn1Component._('value', value, false, null, false, t.line, t.column));
+    instance.tag = Tag.universal(UniversalTypes.external);
+    instance._writtenTagMode = Asn1TagMode.implicit;
+    return instance;
+  }
+
+  /// A component of INSTANCE OF: the field of the class named, at the given path.
+  Asn1Type _instanceOfField(_Token t, Asn1Type named, String path) {
+    final type = _newType(Asn1TypeKind.openType, t);
+    type._classReference = named.referenceName;
+    type._classModule = named.referenceModule;
+    type._classFieldPath = path;
+    type._classArgumentsStart = named._argumentsStart; // INSTANCE OF CLASS{...}
+    type._instanceOf = named.toString();
+    return type;
+  }
+
+  /// .&field.&field...: the path of fields written after a class.
+  String _parseClassFieldPath() {
+    var path = '';
+    while (_peek().isText('.') && _peek(1).isText('&')) {
+      _pos += 2;
+      path += (path.isNotEmpty ? '.&' : '&') + _expectIdentifier('a field name').text;
+    }
+    return path;
+  }
+
+  /// What starts with a name in capital letters, already taken: a reference to a type, to a
+  /// parameterized type, or the field of a class.
+  Asn1Type _parseReferencedType(_Token t) {
     // CLASS.&field, CLASS.&field.&field...
     if (_peek().isText('.') && _peek(1).isText('&')) {
-      var path = '';
-      while (_peek().isText('.') && _peek(1).isText('&')) {
-        _pos += 2;
-        path += (path.isNotEmpty ? '.&' : '&') + _expectIdentifier('a field name').text;
-      }
+      final path = _parseClassFieldPath();
       // What it is, is known when the modules are resolved: the type of the field, or an open type.
       final fieldType = _newType(Asn1TypeKind.openType, t);
       fieldType._classReference = t.text;
@@ -1621,11 +1830,7 @@ class _Parser {
       if (_peek().isText('.') && _peek(1).isText('&')) {
         // CLASS{...}.&field: a field of a parameterized class, with what is given for its
         // parameters.
-        var path = '';
-        while (_peek().isText('.') && _peek(1).isText('&')) {
-          _pos += 2;
-          path += (path.isNotEmpty ? '.&' : '&') + _expectIdentifier('a field name').text;
-        }
+        final path = _parseClassFieldPath();
         final ofInstance = _newType(Asn1TypeKind.openType, t);
         ofInstance._classReference = reference.referenceName;
         ofInstance._classModule = reference.referenceModule;
@@ -1651,12 +1856,7 @@ class _Parser {
         type.isExtensible = true;
         if (_accept('!')) _skipExceptionSpec();
       } else if (t.isText('[[')) {
-        _next();
-        if (_peek().kind == _TokenKind.number && _peek(1).isText(':')) _pos += 2; // version
-        do {
-          type._parsedComponents.add(_parseComponent(choice, true));
-        } while (_accept(','));
-        _expect(']]');
+        _parseVersionGroup(type, choice);
       } else {
         type._parsedComponents.add(_parseComponent(choice, markers == 1));
       }
@@ -1665,6 +1865,16 @@ class _Parser {
       _nameUnnamed(type._parsedComponents);
       return;
     }
+  }
+
+  /// "[[" [version ":"] components "]]": the components added by a version, all extensions.
+  void _parseVersionGroup(Asn1Type type, bool choice) {
+    _next();
+    if (_peek().kind == _TokenKind.number && _peek(1).isText(':')) _pos += 2; // version
+    do {
+      type._parsedComponents.add(_parseComponent(choice, true));
+    } while (_accept(','));
+    _expect(']]');
   }
 
   Asn1Component _parseComponent(bool choice, bool isExtension) {
@@ -1916,45 +2126,48 @@ class _Parser {
         }
         break;
       case _TokenKind.identifier:
-        {
-          _next();
-          final given = _environment?[t.text];
-          if (given != null && given.value != null) {
-            return given.value!; // a parameter: the value given for it
-          }
-          switch (t.text) {
-            case 'TRUE':
-            case 'FALSE':
-              return Asn1Value._(Asn1ValueKind.boolean, t.text, t.line, t.column);
-            case 'NULL':
-              return Asn1Value._(Asn1ValueKind.asn1Null, t.text, t.line, t.column);
-            case 'MIN':
-            case 'MAX':
-            case 'PLUS-INFINITY':
-            case 'MINUS-INFINITY':
-              return Asn1Value._(Asn1ValueKind.special, t.text, t.line, t.column);
-            default:
-              break;
-          }
-          if (_peek().isText(':')) {
-            _next();
-            final chosen = _parseValue();
-            final choice = Asn1Value._(Asn1ValueKind.choice, t.text, t.line, t.column);
-            choice.elements = [chosen];
-            return choice;
-          }
-          if (t.isTypeReference && _peek().isText('.') && _peek(1).isValueReference) {
-            _next();
-            final name = _next();
-            return Asn1Value._(
-                Asn1ValueKind.identifier, '${t.text}.${name.text}', t.line, t.column);
-          }
-          return Asn1Value._(Asn1ValueKind.identifier, t.text, t.line, t.column);
-        }
+        _next();
+        return _parseNamedValue(t);
       default:
         break;
     }
     throw _error('Expected a value, found $t.', t);
+  }
+
+  /// A value that starts with a name, already taken: a keyword, a reference, or the alternative
+  /// of a CHOICE with its value.
+  Asn1Value _parseNamedValue(_Token t) {
+    final given = _environment?[t.text];
+    if (given != null && given.value != null) {
+      return given.value!; // a parameter: the value given for it
+    }
+    switch (t.text) {
+      case 'TRUE':
+      case 'FALSE':
+        return Asn1Value._(Asn1ValueKind.boolean, t.text, t.line, t.column);
+      case 'NULL':
+        return Asn1Value._(Asn1ValueKind.asn1Null, t.text, t.line, t.column);
+      case 'MIN':
+      case 'MAX':
+      case 'PLUS-INFINITY':
+      case 'MINUS-INFINITY':
+        return Asn1Value._(Asn1ValueKind.special, t.text, t.line, t.column);
+      default:
+        break;
+    }
+    if (_peek().isText(':')) {
+      _next();
+      final chosen = _parseValue();
+      final choice = Asn1Value._(Asn1ValueKind.choice, t.text, t.line, t.column);
+      choice.elements = [chosen];
+      return choice;
+    }
+    if (t.isTypeReference && _peek().isText('.') && _peek(1).isValueReference) {
+      _next();
+      final name = _next();
+      return Asn1Value._(Asn1ValueKind.identifier, '${t.text}.${name.text}', t.line, t.column);
+    }
+    return Asn1Value._(Asn1ValueKind.identifier, t.text, t.line, t.column);
   }
 
   /// { ... }: OBJECT IDENTIFIER components (numbers, name(number), references), named values, bit
@@ -1969,28 +2182,11 @@ class _Parser {
         throw _error('"{" not closed.', open);
       }
       if (_accept(',')) continue;
-      if (t.kind == _TokenKind.identifier &&
-          _peek(1).isText('(') &&
-          (_peek(2).kind == _TokenKind.number || _peek(2).isValueReference) &&
-          _peek(3).isText(')')) {
-        // name(number) in an OBJECT IDENTIFIER.
-        _next();
-        _next();
-        final n = _next();
-        _next();
-        final value = Asn1Value._(Asn1ValueKind.identifier, t.text, t.line, t.column);
-        if (n.kind == _TokenKind.number) {
-          value._writtenNumber = BigInt.parse(n.text);
-          value.number = value._writtenNumber;
-        } else {
-          value.elements = [Asn1Value._(Asn1ValueKind.identifier, n.text, n.line, n.column)];
-        }
-        elements.add(value);
+      if (_isNameWithNumber(t)) {
+        elements.add(_parseNameWithNumber(t));
         continue;
       }
-      if (t.kind == _TokenKind.symbol &&
-          !t.isText('{') &&
-          !(t.isText('-') && _peek(1).kind == _TokenKind.number)) {
+      if (_isSymbolInBraces(t)) {
         _next();
         elements.add(Asn1Value._(Asn1ValueKind.special, t.text, t.line, t.column));
         continue;
@@ -2003,6 +2199,35 @@ class _Parser {
     braces._environment = _environment;
     return braces;
   }
+
+  /// True if name(number) or name(reference) comes next, as in an OBJECT IDENTIFIER.
+  bool _isNameWithNumber(_Token t) =>
+      t.kind == _TokenKind.identifier &&
+      _peek(1).isText('(') &&
+      (_peek(2).kind == _TokenKind.number || _peek(2).isValueReference) &&
+      _peek(3).isText(')');
+
+  /// name(number) in an OBJECT IDENTIFIER.
+  Asn1Value _parseNameWithNumber(_Token t) {
+    _next();
+    _next();
+    final n = _next();
+    _next();
+    final value = Asn1Value._(Asn1ValueKind.identifier, t.text, t.line, t.column);
+    if (n.kind == _TokenKind.number) {
+      value._writtenNumber = BigInt.parse(n.text);
+      value.number = value._writtenNumber;
+    } else {
+      value.elements = [Asn1Value._(Asn1ValueKind.identifier, n.text, n.line, n.column)];
+    }
+    return value;
+  }
+
+  /// True for a symbol that is kept as it is in braces: not "{", not the sign of a number.
+  bool _isSymbolInBraces(_Token t) =>
+      t.kind == _TokenKind.symbol &&
+      !t.isText('{') &&
+      !(t.isText('-') && _peek(1).kind == _TokenKind.number);
 }
 
 List<String> _allSyntaxFields(List<Asn1SyntaxItem> items) {

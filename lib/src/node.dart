@@ -343,60 +343,76 @@ final class Node {
     var i = 0;
     var first = true;
     while (i < c.length) {
-      // 8.19.2: subidentifier, base 128, bit 8 set on all but the last octet, no leading 0x80.
-      if (c[i] == 0x80) {
-        throw _error('$typeName subidentifier with a leading 0x80 octet');
-      }
       // Find the end of the subidentifier first, so its size is checked before decoding it.
       final start = i;
-      while (i < c.length && (c[i] & 0x80) != 0) {
-        i++;
-      }
-      if (i >= c.length) {
-        throw _error('$typeName ends inside a subidentifier');
-      }
-      i++;
-      final octets = i - start;
-      if (octets > maxOidSubidentifierOctets) {
-        throw _error('$typeName subidentifier of $octets octets is too long '
-            '(maximum $maxOidSubidentifierOctets)');
-      }
+      i = _subidentifierEnd(c, start, typeName);
       if (!first) {
         text.write('.');
       }
-      if (octets <= 7) {
-        // Up to 7 octets (49 bits) fit an int exactly, also on the web.
-        var value = 0;
-        for (var j = start; j < i; j++) {
-          value = value * 128 + (c[j] & 0x7f);
-        }
-        if (first && !relative) {
-          // 8.19.4: the first subidentifier encodes the first two arcs.
-          if (value < 40) {
-            text.write('0.$value');
-          } else if (value < 80) {
-            text.write('1.${value - 40}');
-          } else {
-            text.write('2.${value - 80}');
-          }
-        } else {
-          text.write(value);
-        }
-      } else {
-        // Longer ones (e.g. 128-bit UUID arcs).
-        var value = BigInt.zero;
-        for (var j = start; j < i; j++) {
-          value = (value << 7) | BigInt.from(c[j] & 0x7f);
-        }
-        if (first && !relative) {
-          text.write('2.${value - BigInt.from(80)}');
-        } else {
-          text.write(value);
-        }
-      }
+      _writeSubidentifier(text, c, start, i, first && !relative);
       first = false;
     }
     return text.toString();
+  }
+
+  /// The index after the subidentifier that starts at [start], whose form and size are checked.
+  int _subidentifierEnd(Uint8List c, int start, String typeName) {
+    // 8.19.2: subidentifier, base 128, bit 8 set on all but the last octet, no leading 0x80.
+    if (c[start] == 0x80) {
+      throw _error('$typeName subidentifier with a leading 0x80 octet');
+    }
+    var i = start;
+    while (i < c.length && (c[i] & 0x80) != 0) {
+      i++;
+    }
+    if (i >= c.length) {
+      throw _error('$typeName ends inside a subidentifier');
+    }
+    i++;
+    final octets = i - start;
+    if (octets > maxOidSubidentifierOctets) {
+      throw _error('$typeName subidentifier of $octets octets is too long '
+          '(maximum $maxOidSubidentifierOctets)');
+    }
+    return i;
+  }
+
+  /// Writes the arc of a subidentifier, or the two arcs of the first one of an OBJECT IDENTIFIER.
+  static void _writeSubidentifier(
+      StringBuffer text, Uint8List c, int start, int end, bool firstTwoArcs) {
+    if (end - start > 7) {
+      _writeLongSubidentifier(text, c, start, end, firstTwoArcs);
+      return;
+    }
+    // Up to 7 octets (49 bits) fit an int exactly, also on the web.
+    var value = 0;
+    for (var j = start; j < end; j++) {
+      value = value * 128 + (c[j] & 0x7f);
+    }
+    if (!firstTwoArcs) {
+      text.write(value);
+    } else if (value < 40) {
+      // 8.19.4: the first subidentifier encodes the first two arcs.
+      text.write('0.$value');
+    } else if (value < 80) {
+      text.write('1.${value - 40}');
+    } else {
+      text.write('2.${value - 80}');
+    }
+  }
+
+  /// Writes a subidentifier of more than 7 octets (e.g. 128-bit UUID arcs).
+  static void _writeLongSubidentifier(
+      StringBuffer text, Uint8List c, int start, int end, bool firstTwoArcs) {
+    var value = BigInt.zero;
+    for (var j = start; j < end; j++) {
+      value = (value << 7) | BigInt.from(c[j] & 0x7f);
+    }
+    if (firstTwoArcs) {
+      text.write('2.${value - BigInt.from(80)}');
+    } else {
+      text.write(value);
+    }
   }
 
   /// The value of a character string. The type is that of the tag; a node whose tag is not of
@@ -617,46 +633,14 @@ final class Node {
   double _binaryReal(Uint8List c) {
     final first = c[0];
     final negative = (first & 0x40) != 0;
-    final int baseBits;
-    switch ((first >> 4) & 0x03) {
-      case 0:
-        baseBits = 1; // base 2
-      case 1:
-        baseBits = 3; // base 8
-      case 2:
-        baseBits = 4; // base 16
-      default:
-        throw _error('reserved REAL base');
-    }
+    final baseBits = _realBaseBits(first);
     final scale = (first >> 2) & 0x03;
-    var pos = 1;
-    var exponentLength = (first & 0x03) + 1;
-    if (exponentLength == 4) {
-      if (c.length < 2) {
-        throw _error('REAL ends before its exponent');
-      }
-      exponentLength = c[1];
-      pos = 2;
-      if (exponentLength == 0) {
-        throw _error('REAL exponent of no octets');
-      }
-    }
+    final exponentLength = _realExponentLength(c);
+    var pos = (first & 0x03) == 3 ? 2 : 1;
     if (c.length < pos + exponentLength + 1) {
       throw _error('REAL ends before its mantissa');
     }
-    // An exponent beyond these bounds gives zero or infinity whatever the mantissa (which is
-    // limited by the size of the data): no need for more than this.
-    const limit = 1099511627776; // 2^40
-    var exponent = (c[pos] & 0x80) != 0 ? -1 : 0;
-    for (var i = 0; i < exponentLength; i++) {
-      exponent = exponent * 256 + c[pos + i];
-      if (exponent > limit) {
-        exponent = limit;
-      }
-      if (exponent < -limit) {
-        exponent = -limit;
-      }
-    }
+    final exponent = _realExponent(c, pos, exponentLength);
     pos += exponentLength;
     // The mantissa, big-endian; only its 64 most significant bits matter for a double.
     var start = pos;
@@ -678,6 +662,53 @@ final class Node {
     final power = exponent * baseBits + scale + dropped;
     final value = _scaleByPowerOfTwo(mantissa.toDouble(), power);
     return negative ? -value : value;
+  }
+
+  /// The bits of a digit in the base of a binary REAL, from its first octet.
+  int _realBaseBits(int first) {
+    switch ((first >> 4) & 0x03) {
+      case 0:
+        return 1; // base 2
+      case 1:
+        return 3; // base 8
+      case 2:
+        return 4; // base 16
+      default:
+        throw _error('reserved REAL base');
+    }
+  }
+
+  /// The number of octets of the exponent of a binary REAL, which must be there.
+  int _realExponentLength(Uint8List c) {
+    final exponentLength = (c[0] & 0x03) + 1;
+    if (exponentLength != 4) {
+      return exponentLength;
+    }
+    if (c.length < 2) {
+      throw _error('REAL ends before its exponent');
+    }
+    if (c[1] == 0) {
+      throw _error('REAL exponent of no octets');
+    }
+    return c[1];
+  }
+
+  /// The exponent of a binary REAL, in two's complement, kept within bounds.
+  static int _realExponent(Uint8List c, int pos, int exponentLength) {
+    // An exponent beyond these bounds gives zero or infinity whatever the mantissa (which is
+    // limited by the size of the data): no need for more than this.
+    const limit = 1099511627776; // 2^40
+    var exponent = (c[pos] & 0x80) != 0 ? -1 : 0;
+    for (var i = 0; i < exponentLength; i++) {
+      exponent = exponent * 256 + c[pos + i];
+      if (exponent > limit) {
+        exponent = limit;
+      }
+      if (exponent < -limit) {
+        exponent = -limit;
+      }
+    }
+    return exponent;
   }
 
   // ---------------------------------------------------------------

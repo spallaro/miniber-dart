@@ -77,33 +77,16 @@ final class _SchemaDecoder {
   /// string. Contents that are not a value of the type are an error only when the constraints
   /// are checked; otherwise the string is left as it is.
   void _decodeContained(Asn1Element element, Asn1Type type, String path) {
-    final value = element._value;
-    final contents = value is Uint8List
-        ? value
-        : value is BitString && value.unusedBits == 0
-            ? value.bytes
-            : null;
+    final contents = _wholeOctetsOf(element._value);
     final node = element.node;
-    if (contents == null || node == null) {
-      return;
-    }
-    if (_containedDepth >= _maxContainedDepth) {
-      if (_checkConstraints) {
-        throw _decodeError(
-            path, 'contents constraints nested more than $_maxContainedDepth levels', node);
-      }
+    if (contents == null || node == null || _isContainedTooDeep(path, node)) {
       return;
     }
     _containedDepth++;
     try {
-      final options = _strict == EncodingRules.der
-          ? DecodeOptions.requireDer
-          : _strict == EncodingRules.cer
-              ? DecodeOptions.requireCer
-              : DecodeOptions.none;
       // The nodes in the contents are one level inside the string, and count with the others.
-      final nodes =
-          readContents(contents, 0, options, _maxDepth, _maxNodes, element._depth + 1, _counter);
+      final nodes = readContents(
+          contents, 0, _strictOptions(), _maxDepth, _maxNodes, element._depth + 1, _counter);
       if (nodes.length != 1) {
         throw _decodeError(
             path, 'the contents must be one value of $type, found ${nodes.length}', node);
@@ -111,23 +94,55 @@ final class _SchemaDecoder {
       _depth = element._depth + 1;
       element._definedValue = decode(type, nodes[0], element.name, path);
     } on Asn1ParseException catch (ex) {
-      if (isLimitExceeded(ex)) {
-        // Beyond the limits of the call: an error of the data in every mode.
-        if (ex.message.startsWith(path)) {
-          rethrow;
-        }
-        throw limitExceeded('$path: ${ex.message}', ex);
-      } else if (!_checkConstraints) {
-        element._definedValue = null;
-      } else if (ex.message.startsWith(path)) {
+      final error = _containedError(ex, type, path, node);
+      if (identical(error, ex)) {
         rethrow;
-      } else {
-        throw _decodeError(
-            path, 'the contents are not a value of $type: ${_withoutDotsAtEnd(ex.message)}', node);
       }
+      if (error != null) {
+        throw error;
+      }
+      element._definedValue = null;
     } finally {
       _containedDepth--;
     }
+  }
+
+  /// True at the last level of contents constraints inside contents constraints: an error when
+  /// the constraints are checked.
+  bool _isContainedTooDeep(String path, Node node) {
+    if (_containedDepth < _maxContainedDepth) {
+      return false;
+    }
+    if (_checkConstraints) {
+      throw _decodeError(
+          path, 'contents constraints nested more than $_maxContainedDepth levels', node);
+    }
+    return true;
+  }
+
+  /// The options that ask the reader for the rules being checked.
+  DecodeOptions _strictOptions() {
+    if (_strict == EncodingRules.der) {
+      return DecodeOptions.requireDer;
+    }
+    return _strict == EncodingRules.cer ? DecodeOptions.requireCer : DecodeOptions.none;
+  }
+
+  /// What an error in the contents of a string becomes: the error itself, another one with the
+  /// path, or null when the string is left as it is.
+  Asn1ParseException? _containedError(
+      Asn1ParseException ex, Asn1Type type, String path, Node node) {
+    if (isLimitExceeded(ex)) {
+      // Beyond the limits of the call: an error of the data in every mode.
+      return ex.message.startsWith(path) ? ex : limitExceeded('$path: ${ex.message}', ex);
+    }
+    if (!_checkConstraints) {
+      return null;
+    }
+    return ex.message.startsWith(path)
+        ? ex
+        : _decodeError(
+            path, 'the contents are not a value of $type: ${_withoutDotsAtEnd(ex.message)}', node);
   }
 
   /// Table constraints: the values whose type the object set gives, for the value of another
@@ -138,26 +153,36 @@ final class _SchemaDecoder {
         continue;
       }
       if (field.kind == Asn1TypeKind.openType) {
-        final open = _tableOf(field.type);
-        final type = open != null ? _fromTable(open, field, path) : null;
-        if (type != null) {
-          _decodeOpen(field, type, '$path.${field.name}');
-        }
+        _resolveOpenTable(field, path);
       } else if (field._containedType != null) {
         final type = _fromTable(_tableOf(field._containedType)!, field, path);
         if (type != null) {
           _decodeContained(field, type, '$path.${field.name}');
         }
       } else if (_isOfKind(field.kind)) {
-        final element = _tableOf(field.definition!.elementType);
-        final itemType = element != null ? _fromTable(element, field, path) : null;
-        if (itemType != null) {
-          // values SET OF ATTRIBUTE.&Type({Set}{@type})
-          for (var i = 0; i < field._items.length; i++) {
-            _decodeOpen(field._items[i], itemType, '$path.${field.name}[$i]');
-          }
-        }
+        _resolveItemTables(field, path);
       }
+    }
+  }
+
+  /// A component that is an open type: its value, with the type the object set gives.
+  void _resolveOpenTable(Asn1Element field, String path) {
+    final open = _tableOf(field.type);
+    final type = open != null ? _fromTable(open, field, path) : null;
+    if (type != null) {
+      _decodeOpen(field, type, '$path.${field.name}');
+    }
+  }
+
+  /// values SET OF ATTRIBUTE.&Type({Set}{@type}): every item, with the type the object set gives.
+  void _resolveItemTables(Asn1Element field, String path) {
+    final element = _tableOf(field.definition!.elementType);
+    final itemType = element != null ? _fromTable(element, field, path) : null;
+    if (itemType == null) {
+      return;
+    }
+    for (var i = 0; i < field._items.length; i++) {
+      _decodeOpen(field._items[i], itemType, '$path.${field.name}[$i]');
     }
   }
 
@@ -216,19 +241,7 @@ final class _SchemaDecoder {
     var n = node;
     var level = _depth; // of n: one more at every explicit tag
     var matched = false; // the outermost tag of the next level was replaced by an implicit tag
-    List<Asn1Type>? ranges; // value ranges written at the position or at a reference behind it
-    List<Asn1Type>? constrained; // the same, for DecodeOptions.checkConstraints
-    Asn1Type? found;
-    for (var guard = 0; found == null; guard++) {
-      if (guard > 1000) {
-        throw _decodeError(path, 'references loop', node);
-      }
-      if (t != null && t._hasValueRange && _strict != null) {
-        (ranges ??= []).add(t);
-      }
-      if (_checkConstraints && t != null && t.constraint != null) {
-        (constrained ??= []).add(t);
-      }
+    for (var guard = 0; guard <= 1000; guard++) {
       if (t == null) {
         // Import from a module that was not given.
         return Asn1Element._(name, position, null, node).._value = n;
@@ -238,28 +251,36 @@ final class _SchemaDecoder {
         if (!matched && n.tag != tag) {
           throw _decodeError(path, 'expected $tag, found ${n.tag}', n);
         }
-        if (t.tagMode == Asn1TagMode.explicit) {
-          if (!n.isConstructed || n.nodes?.length != 1) {
-            throw _decodeError(path, 'the explicit tag $tag must hold exactly one value', n);
-          }
-          n = n.nodes![0];
+        matched = t.tagMode != Asn1TagMode.explicit;
+        if (!matched) {
+          n = _insideExplicitTag(tag, n, path);
           level++;
-          matched = false;
-        } else {
-          matched = true;
         }
       }
       if (t.kind != Asn1TypeKind.reference) {
-        found = t;
-      } else {
-        t = t.target;
+        return _decodeDefinition(position, t, node, n, level, matched, name, path);
       }
+      t = t.target;
     }
-    final definition = found;
+    throw _decodeError(path, 'references loop', node);
+  }
+
+  /// The one value an explicit tag holds.
+  Node _insideExplicitTag(Tag tag, Node n, String path) {
+    if (!n.isConstructed || n.nodes?.length != 1) {
+      throw _decodeError(path, 'the explicit tag $tag must hold exactly one value', n);
+    }
+    return n.nodes![0];
+  }
+
+  /// A value of the type found behind the position: [n] is the node inside the tags, at the
+  /// nesting level [level]; [matched] says an implicit tag replaced the tag of the type.
+  Asn1Element _decodeDefinition(Asn1Type position, Asn1Type definition, Node node, Node n,
+      int level, bool matched, String name, String path) {
     final element = Asn1Element._(name, position, definition, node).._depth = level;
     if (definition.kind == Asn1TypeKind.choice) {
       _decodeChoice(element, definition, n, path);
-      _checkAgainstConstraints(constrained, element, path, n);
+      _checkAgainstConstraints(position, definition, element, path, n);
       return element;
     }
     if (definition.kind == Asn1TypeKind.any || definition.kind == Asn1TypeKind.openType) {
@@ -271,9 +292,7 @@ final class _SchemaDecoder {
       throw _decodeError(
           path, 'expected ${Tag.universal(universal)} ($definition), found ${n.tag}', n);
     }
-    final constructedKind = definition.kind == Asn1TypeKind.sequence ||
-        definition.kind == Asn1TypeKind.set ||
-        _isOfKind(definition.kind);
+    final constructedKind = _isConstructedKind(definition.kind);
     final strict = _strict;
     if (matched && strict != null && universal != null && !constructedKind) {
       // The decoder couldn't check an implicitly tagged value: check it as its base type.
@@ -292,24 +311,43 @@ final class _SchemaDecoder {
       case Asn1TypeKind.sequenceOf || Asn1TypeKind.setOf:
         _decodeOf(element, definition, n, path);
       default:
-        final value = n;
-        _guardRead(path, () => _readPrimitive(element, definition, value));
+        _guardRead(path, () => _readPrimitive(element, definition, n));
         _checkEnumerated(definition, element, path, n);
-        _checkValueRanges(ranges, definition, element, path, n);
+        _checkValueRanges(position, definition, element, path, n);
         _checkNamedBits(position, definition, element, path, n);
     }
-    _checkAgainstConstraints(constrained, element, path, n);
+    _checkAgainstConstraints(position, definition, element, path, n);
     return element;
+  }
+
+  /// The types that have what the test asks for, from the position through the references to
+  /// its definition, outermost first; null if there is none.
+  List<Asn1Type>? _typesBehind(
+      Asn1Type position, Asn1Type definition, bool Function(Asn1Type type) test) {
+    List<Asn1Type>? found;
+    for (Asn1Type? t = position; t != null; t = t.target) {
+      if (test(t)) {
+        (found ??= []).add(t);
+      }
+      if (identical(t, definition)) {
+        break;
+      }
+    }
+    return found;
   }
 
   /// Strict decoding: an INTEGER must be within its value range constraints (X.680 51.4). Like
   /// the character sets, not a rule of DER or CER alone, but checked when strictly valid data
   /// is asked for.
-  void _checkValueRanges(
-      List<Asn1Type>? ranges, Asn1Type t, Asn1Element element, String path, Node n) {
+  void _checkValueRanges(Asn1Type position, Asn1Type t, Asn1Element element, String path, Node n) {
     final value = element._value;
     final strict = _strict;
-    if (ranges == null || strict == null || t.kind != Asn1TypeKind.integer || value is! BigInt) {
+    if (strict == null || t.kind != Asn1TypeKind.integer || value is! BigInt) {
+      return;
+    }
+    // The value ranges written at the position or at a reference behind it.
+    final ranges = _typesBehind(position, t, _hasValueRangeAt);
+    if (ranges == null) {
       return;
     }
     for (final range in ranges) {
@@ -328,7 +366,11 @@ final class _SchemaDecoder {
   /// [DecodeOptions.checkConstraints]: the value against the constraints written at the
   /// position and at the references behind it (X.680 49 to 51). Only a definite "no" rejects it.
   void _checkAgainstConstraints(
-      List<Asn1Type>? constrained, Asn1Element element, String path, Node n) {
+      Asn1Type position, Asn1Type definition, Asn1Element element, String path, Node n) {
+    if (!_checkConstraints) {
+      return;
+    }
+    final constrained = _typesBehind(position, definition, _hasConstraintAt);
     if (constrained == null) {
       return;
     }
@@ -399,31 +441,16 @@ final class _SchemaDecoder {
     final components = t.components;
     for (var k = 0; k < components.length; k++) {
       final c = components[k];
-      // Elements of later versions (extensible types) before a known component are skipped.
-      while (t.isExtensible &&
-          i < children.length &&
-          !_canStart(c.type, children[i]) &&
-          !components.skip(k).any((later) => _canStart(later.type, children[i]))) {
-        unknown.add(children[i++]);
-      }
+      i = _skipUnknownBefore(t, k, children, i, unknown);
       if (i < children.length && _canStart(c.type, children[i])) {
         _depth = element._depth + 1;
         final field = decode(c.type, children[i], c.name, '$path.${c.name}');
         _checkNotDefault(c, field, path, children[i]);
         fields.add(field);
         i++;
-      } else if (c.canBeAbsent) {
-        if (c.defaultValue != null) {
-          fields.add(_defaultElement(c, _schema, _readingDefaults));
-        }
-      } else {
-        throw _decodeError(
-            path,
-            i < children.length
-                ? 'component ${c.name} (${c.type}) expected, found ${children[i].tag}'
-                : 'component ${c.name} (${c.type}) is missing',
-            i < children.length ? children[i] : n);
+        continue;
       }
+      _addAbsentComponent(c, i < children.length ? children[i] : null, n, path, fields);
     }
     for (; i < children.length; i++) {
       if (!t.isExtensible) {
@@ -437,6 +464,36 @@ final class _SchemaDecoder {
       .._unknownExtensions = unknown;
     _resolveDefinedBy(fields, path);
     _resolveTables(fields, path);
+  }
+
+  /// A component that is not in the data, where [next] is the node found in its place, if any:
+  /// its DEFAULT value is added, and a component that must be there is an error.
+  void _addAbsentComponent(
+      Asn1Component c, Node? next, Node n, String path, List<Asn1Element> fields) {
+    if (!c.canBeAbsent) {
+      throw _decodeError(
+          path,
+          next != null
+              ? 'component ${c.name} (${c.type}) expected, found ${next.tag}'
+              : 'component ${c.name} (${c.type}) is missing',
+          next ?? n);
+    }
+    if (c.defaultValue != null) {
+      fields.add(_defaultElement(c, _schema, _readingDefaults));
+    }
+  }
+
+  /// Elements of later versions (extensible types) before the known component [k] are skipped:
+  /// those that neither it nor a later component can start with. Returns the next child.
+  int _skipUnknownBefore(Asn1Type t, int k, List<Node> children, int start, List<Node> unknown) {
+    var i = start;
+    if (!t.isExtensible) {
+      return i;
+    }
+    while (i < children.length && !_canStartFrom(t.components, k, children[i])) {
+      unknown.add(children[i++]);
+    }
+    return i;
   }
 
   void _decodeSet(Asn1Element element, Asn1Type t, Node n, String path) {
@@ -469,18 +526,38 @@ final class _SchemaDecoder {
       found[c] = field;
       decoded.add(field);
     }
-    // X.690 10.3: DER and CER put SET components in tag order.
+    _checkSetOrder(children, path);
+    final fields = _setFields(t, found, n, path);
+    decoded
+      ..clear()
+      ..addAll(fields); // with the DEFAULT values, in the order of the definition
+    element
+      .._fields = fields
+      .._unknownExtensions = unknown;
+    _resolveDefinedBy(fields, path);
+    _resolveTables(fields, path);
+  }
+
+  /// X.690 10.3: DER and CER put SET components in tag order.
+  void _checkSetOrder(List<Node> children, String path) {
     final strict = _strict;
-    if (strict != null) {
-      for (var i = 1; i < children.length; i++) {
-        if (compareTags(children[i - 1], children[i]) > 0) {
-          throw _decodeError(
-              path,
-              'Not valid ${_rulesName(strict)}: SET components must be in tag order (10.3)',
-              children[i]);
-        }
+    if (strict == null) {
+      return;
+    }
+    for (var i = 1; i < children.length; i++) {
+      if (compareTags(children[i - 1], children[i]) > 0) {
+        throw _decodeError(
+            path,
+            'Not valid ${_rulesName(strict)}: SET components must be in tag order (10.3)',
+            children[i]);
       }
     }
+  }
+
+  /// The components of a SET in the order of the definition: those found and, for the others,
+  /// their DEFAULT values.
+  List<Asn1Element> _setFields(
+      Asn1Type t, Map<Asn1Component, Asn1Element> found, Node n, String path) {
     final fields = <Asn1Element>[];
     for (final c in t.components) {
       final field = found[c];
@@ -492,14 +569,7 @@ final class _SchemaDecoder {
         throw _decodeError(path, 'component ${c.name} (${c.type}) is missing', n);
       }
     }
-    decoded
-      ..clear()
-      ..addAll(fields); // with the DEFAULT values, in the order of the definition
-    element
-      .._fields = fields
-      .._unknownExtensions = unknown;
-    _resolveDefinedBy(fields, path);
-    _resolveTables(fields, path);
+    return fields;
   }
 
   void _decodeOf(Asn1Element element, Asn1Type t, Node n, String path) {
@@ -577,6 +647,34 @@ final class _SchemaDecoder {
       }
     }
   }
+}
+
+/// The octets of an OCTET STRING, or of a BIT STRING without unused bits; null for anything else.
+Uint8List? _wholeOctetsOf(Object? value) {
+  if (value is Uint8List) {
+    return value;
+  }
+  return value is BitString && value.unusedBits == 0 ? value.bytes : null;
+}
+
+/// True for a type with a value range written at it.
+bool _hasValueRangeAt(Asn1Type type) => type._hasValueRange;
+
+/// True for a type with a constraint written at it.
+bool _hasConstraintAt(Asn1Type type) => type.constraint != null;
+
+/// SEQUENCE, SET, SEQUENCE OF and SET OF: the types that always use the constructed form.
+bool _isConstructedKind(Asn1TypeKind kind) =>
+    kind == Asn1TypeKind.sequence || kind == Asn1TypeKind.set || _isOfKind(kind);
+
+/// True if the component [first], or one after it, can start with the node.
+bool _canStartFrom(List<Asn1Component> components, int first, Node node) {
+  for (var k = first; k < components.length; k++) {
+    if (_canStart(components[k].type, node)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 String _withoutDotsAtEnd(String text) {

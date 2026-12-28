@@ -126,20 +126,31 @@ class _ValueRange implements _Asn1Constraint {
     if (value is String && !characters || value is BigInt && characters) {
       return _Answer.unknown;
     }
-    BigInt? point;
-    if (value is BigInt) {
-      point = value;
-    } else if (value is String && value.isNotEmpty && (alphabet || _isOneCharacter(value))) {
-      point = BigInt.from(value.runes.first);
-    }
+    final point = _pointOf(value, alphabet);
     if (point == null || !_isBound(_minimum) || !_isBound(_maximum)) {
       return _Answer.unknown;
     }
+    return _holds(point) ? _Answer.yes : _Answer.no;
+  }
+
+  /// True if the number is between the bounds.
+  bool _holds(BigInt point) {
     final low = _ValueRange._bound(_minimum);
     final high = _ValueRange._bound(_maximum);
     final above = low == null || (_minimumOpen ? point > low : point >= low);
     final below = high == null || (_maximumOpen ? point < high : point <= high);
-    return above && below ? _Answer.yes : _Answer.no;
+    return above && below;
+  }
+
+  /// The value as a number: an INTEGER, or the one character of a string; null for anything else.
+  static BigInt? _pointOf(Object? value, bool alphabet) {
+    if (value is BigInt) {
+      return value;
+    }
+    if (value is String && value.isNotEmpty && (alphabet || _isOneCharacter(value))) {
+      return BigInt.from(value.runes.first);
+    }
+    return null;
   }
 
   /// True for MIN and MAX (null), a number or one character: what can be a bound.
@@ -255,44 +266,63 @@ class _WithComponents implements _Asn1Constraint {
     }
     final element = value;
     final isChoice = element.kind == Asn1TypeKind.choice;
-    Asn1Element? find(String name) => isChoice
-        ? (element.choice == name ? element.chosen : null)
-        : element.fields.find((f) => f.name == name && !f.isDefault);
     var result = _Answer.yes;
     for (final c in _components) {
-      final field = find(c.name);
-      // 51.8.9: in a full specification, a component without PRESENT or ABSENT is PRESENT.
-      final presence = c.presence == _Presence.any && !_partial && c.value == null
-          ? _Presence.present
-          : c.presence;
-      if (presence == _Presence.present && field == null ||
-          presence == _Presence.absent && field != null) {
-        context.reason = presence == _Presence.present
-            ? 'the absence of ${c.name}'
-            : 'the presence of ${c.name}';
+      final answer = _testComponent(c, element, isChoice, context);
+      if (answer == _Answer.no) {
         return _Answer.no;
       }
-      if (field != null && c.value != null) {
-        final answer = c.value!.test(_valueOf(field), false, context);
-        if (answer == _Answer.no) {
-          context.reason = '${context.reason ?? 'the value'} of ${c.name}';
-          return _Answer.no;
-        }
-        if (answer == _Answer.unknown) result = _Answer.unknown;
-      }
+      if (answer == _Answer.unknown) result = _Answer.unknown;
     }
-    if (!_partial) {
-      // 51.8.9: components that are not listed must be absent.
-      final listed = _components.map((c) => c.name).toSet();
-      final extra = isChoice
-          ? (element.choice != null && !listed.contains(element.choice) ? element.choice : null)
-          : element.fields.find((f) => !f.isDefault && !listed.contains(f.name))?.name;
-      if (extra != null) {
-        context.reason = 'the presence of $extra';
-        return _Answer.no;
-      }
+    // 51.8.9: components that are not listed must be absent.
+    final extra = _partial ? null : _unlistedIn(element, isChoice);
+    if (extra != null) {
+      context.reason = 'the presence of $extra';
+      return _Answer.no;
     }
     return result;
+  }
+
+  /// The component of the value with the given name: the chosen alternative, or a field that is
+  /// not a DEFAULT left out.
+  static Asn1Element? _fieldNamed(Asn1Element element, bool isChoice, String name) {
+    if (isChoice) {
+      return element.choice == name ? element.chosen : null;
+    }
+    return element.fields.find((f) => f.name == name && !f.isDefault);
+  }
+
+  /// 51.8.9: in a full specification, a component without PRESENT or ABSENT is PRESENT.
+  _Presence _presenceOf(_Component c) =>
+      c.presence == _Presence.any && !_partial && c.value == null ? _Presence.present : c.presence;
+
+  /// One component of the list: its presence, then its value.
+  _Answer _testComponent(_Component c, Asn1Element element, bool isChoice, _Context context) {
+    final field = _fieldNamed(element, isChoice, c.name);
+    final presence = _presenceOf(c);
+    if (presence == _Presence.present && field == null ||
+        presence == _Presence.absent && field != null) {
+      context.reason =
+          presence == _Presence.present ? 'the absence of ${c.name}' : 'the presence of ${c.name}';
+      return _Answer.no;
+    }
+    if (field == null || c.value == null) {
+      return _Answer.yes;
+    }
+    final answer = c.value!.test(_valueOf(field), false, context);
+    if (answer == _Answer.no) {
+      context.reason = '${context.reason ?? 'the value'} of ${c.name}';
+    }
+    return answer;
+  }
+
+  /// The name of a component of the value that is not in the list, or null.
+  String? _unlistedIn(Asn1Element element, bool isChoice) {
+    final listed = _components.map((c) => c.name).toSet();
+    if (isChoice) {
+      return element.choice != null && !listed.contains(element.choice) ? element.choice : null;
+    }
+    return element.fields.find((f) => !f.isDefault && !listed.contains(f.name))?.name;
   }
 }
 
@@ -551,14 +581,7 @@ class _ConstraintParser {
 
   _Asn1Constraint _elements() {
     final t = _peek();
-    if (t.isText('(')) {
-      if (++_nesting > _maxNesting) throw _NotUnderstood();
-      _pos++;
-      final inner = _elementSet();
-      _expect(')');
-      _nesting--;
-      return inner;
-    }
+    if (t.isText('(')) return _nestedElementSet();
     if (_accept('SIZE')) return _Size(_parenthesized());
     if (_accept('FROM')) return _From(_parenthesized());
     if (_accept('PATTERN')) {
@@ -570,14 +593,30 @@ class _ConstraintParser {
       _expect('COMPONENTS');
       return _components();
     }
-    if (_accept('INCLUDES')) return _containedType();
-    if (t.isTypeReference &&
-        !t.isText('MIN') &&
-        !t.isText('MAX') &&
-        !t.isText('TRUE') &&
-        !t.isText('FALSE')) {
-      return _containedType();
-    }
+    if (_accept('INCLUDES') || _startsContainedType(t)) return _containedType();
+    return _valueOrRange();
+  }
+
+  /// "(" ElementSetSpec ")"
+  _Asn1Constraint _nestedElementSet() {
+    if (++_nesting > _maxNesting) throw _NotUnderstood();
+    _pos++;
+    final inner = _elementSet();
+    _expect(')');
+    _nesting--;
+    return inner;
+  }
+
+  /// True for the name of a type: a contained subtype written without INCLUDES.
+  static bool _startsContainedType(_Token t) =>
+      t.isTypeReference &&
+      !t.isText('MIN') &&
+      !t.isText('MAX') &&
+      !t.isText('TRUE') &&
+      !t.isText('FALSE');
+
+  /// A single value, or "lower..upper" with "<" at an open bound.
+  _Asn1Constraint _valueOrRange() {
     final low = _bound();
     final lowOpen = _accept('<');
     if (!_accept('..')) {

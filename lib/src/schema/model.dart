@@ -596,30 +596,15 @@ final class Asn1Type {
     }
     switch (kind) {
       case Asn1TypeKind.reference:
-        text.write(
-            referenceModule != null ? '$referenceModule.$referenceName' : (referenceName ?? ''));
+        text.write(_referenceText());
       case Asn1TypeKind.sequence || Asn1TypeKind.set || Asn1TypeKind.choice:
-        text.write(kind == Asn1TypeKind.sequence
-            ? 'SEQUENCE'
-            : kind == Asn1TypeKind.set
-                ? 'SET'
-                : 'CHOICE');
-        text.write(' { ${components.join(', ')}');
-        if (isExtensible) {
-          text.write(components.isNotEmpty ? ', ...' : '...');
-        }
-        text.write(' }');
+        _writeComponentsText(text);
       case Asn1TypeKind.sequenceOf || Asn1TypeKind.setOf:
-        text.write(kind == Asn1TypeKind.sequenceOf ? 'SEQUENCE OF ' : 'SET OF ');
-        if (elementName != null) {
-          text.write('$elementName ');
-        }
-        text.write(elementType == null ? '' : elementType.toString());
+        _writeElementTypeText(text);
       case Asn1TypeKind.any:
         text.write(definedBy != null ? 'ANY DEFINED BY $definedBy' : 'ANY');
       case Asn1TypeKind.openType:
-        text.write(
-            classField != null ? '${_classReference ?? ''}.${_classFieldPath ?? ''}' : 'open type');
+        text.write(_openTypeText());
       default:
         text.write(_keywordFor(kind, universalType));
         if (namedNumbers.isNotEmpty) {
@@ -627,6 +612,37 @@ final class Asn1Type {
         }
     }
     return text.toString();
+  }
+
+  /// The name a reference is written with: "Module.Name" or "Name".
+  String _referenceText() =>
+      referenceModule != null ? '$referenceModule.$referenceName' : (referenceName ?? '');
+
+  /// What an open type is written as: "CLASS.&field" when it is the field of a class.
+  String _openTypeText() =>
+      classField != null ? '${_classReference ?? ''}.${_classFieldPath ?? ''}' : 'open type';
+
+  /// Writes a SEQUENCE, SET or CHOICE with its components.
+  void _writeComponentsText(StringBuffer text) {
+    text.write(kind == Asn1TypeKind.sequence
+        ? 'SEQUENCE'
+        : kind == Asn1TypeKind.set
+            ? 'SET'
+            : 'CHOICE');
+    text.write(' { ${components.join(', ')}');
+    if (isExtensible) {
+      text.write(components.isNotEmpty ? ', ...' : '...');
+    }
+    text.write(' }');
+  }
+
+  /// Writes a SEQUENCE OF or SET OF with its element.
+  void _writeElementTypeText(StringBuffer text) {
+    text.write(kind == Asn1TypeKind.sequenceOf ? 'SEQUENCE OF ' : 'SET OF ');
+    if (elementName != null) {
+      text.write('$elementName ');
+    }
+    text.write(elementType == null ? '' : elementType.toString());
   }
 }
 

@@ -179,7 +179,7 @@ const _Identified _notIdentified = (key: null, type: null);
 ({Asn1Type? type, bool unknown}) _typeFromTable(
     Asn1Type open, _Identified Function(_AtReference reference) identify) {
   final set = open.objectSet!;
-  final conditions = <({Asn1ClassField field, Object key})>[];
+  final conditions = <_TableCondition>[];
   for (final reference in open._atComponents!) {
     final identified = identify(reference);
     var key = identified.key;
@@ -189,36 +189,13 @@ const _Identified _notIdentified = (key: null, type: null);
     if (key == null) {
       return (type: null, unknown: false);
     }
-    // The field the identifying component is of (EXTENSION.&id); for one component alone,
-    // otherwise the UNIQUE field of the class.
-    Asn1ClassField? keyField;
-    var identifying = identified.type;
-    for (var guard = 0; identifying != null && keyField == null && guard < 1000; guard++) {
-      keyField = identifying.classField;
-      identifying = identifying.kind == Asn1TypeKind.reference ? identifying.target : null;
-    }
-    if (keyField == null ||
-        keyField.kind != Asn1FieldKind.fixedTypeValue ||
-        set.objectClass.getField(keyField.name) != keyField) {
-      keyField =
-          open._atComponents!.length == 1 ? set.objectClass.fields.find((f) => f.isUnique) : null;
-    }
+    final keyField = _tableKeyField(open, set, identified.type);
     if (keyField == null) {
       return (type: null, unknown: false);
     }
     conditions.add((field: keyField, key: key));
   }
-  final found = set.objects.find((item) => conditions.every((condition) {
-        final value = item.get(condition.field.name)?.value;
-        final key = condition.key;
-        if (key is String) {
-          return value != null && value.objectIdentifier == key;
-        }
-        if (key is BigInt) {
-          return value != null && value.number == key;
-        }
-        return key is int && value != null && value.number == BigInt.from(key);
-      }));
+  final found = _tableObjectFor(set, conditions);
   if (found == null) {
     return (type: null, unknown: !set.isExtensible);
   }
@@ -226,6 +203,60 @@ const _Identified _notIdentified = (key: null, type: null);
   final field = open.classField!;
   final typeField = field.kind == Asn1FieldKind.type ? field.name : field.typeField;
   return (type: typeField != null ? found.get(typeField)?.type : null, unknown: false);
+}
+
+/// A field of the class, with the value an object must have in it.
+typedef _TableCondition = ({Asn1ClassField field, Object key});
+
+/// The field the identifying component is of (EXTENSION.&id); for one component alone,
+/// otherwise the UNIQUE field of the class.
+Asn1ClassField? _tableKeyField(Asn1Type open, Asn1ObjectSet set, Asn1Type? identifying) {
+  Asn1ClassField? keyField;
+  var type = identifying;
+  for (var guard = 0; type != null && keyField == null && guard < 1000; guard++) {
+    keyField = type.classField;
+    type = type.kind == Asn1TypeKind.reference ? type.target : null;
+  }
+  if (keyField != null &&
+      keyField.kind == Asn1FieldKind.fixedTypeValue &&
+      set.objectClass.getField(keyField.name) == keyField) {
+    return keyField;
+  }
+  return open._atComponents!.length == 1 ? set.objectClass.fields.find((f) => f.isUnique) : null;
+}
+
+/// The first object of the set that has the value of every condition, or null.
+Asn1Object? _tableObjectFor(Asn1ObjectSet set, List<_TableCondition> conditions) {
+  for (final item in set.objects) {
+    if (_tableObjectHas(item, conditions)) {
+      return item;
+    }
+  }
+  return null;
+}
+
+/// True if the object has the value of every condition.
+bool _tableObjectHas(Asn1Object item, List<_TableCondition> conditions) {
+  for (final condition in conditions) {
+    if (!_tableKeyIs(item.get(condition.field.name)?.value, condition.key)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// True if the value of a field is the key: an OBJECT IDENTIFIER (dotted) or an INTEGER.
+bool _tableKeyIs(Asn1Value? value, Object key) {
+  if (value == null) {
+    return false;
+  }
+  if (key is String) {
+    return value.objectIdentifier == key;
+  }
+  if (key is BigInt) {
+    return value.number == key;
+  }
+  return key is int && value.number == BigInt.from(key);
 }
 
 /// A SEQUENCE or SET being built, with the values given for its components.
@@ -260,27 +291,29 @@ _Identified _identifyIn(List<_BuildFrame> frames, _AtReference reference) {
     if (component == null || !frame.values.containsKey(reference.path[0])) {
       continue;
     }
-    var value = frame.values[reference.path[0]];
-    var type = component.type;
-    for (var k = 1; k < reference.path.length && value != null; k++) {
-      final name = reference.path[k];
-      final inner = type.resolve()?.components.find((c) => c.name == name);
-      if (value is Asn1Element) {
-        value = value.field(name);
-      } else {
-        value = _fieldsOf(value)?[name];
-      }
-      if (inner == null) {
-        value = null;
-        break;
-      }
-      type = inner.type;
-    }
-    if (value != null) {
-      return (key: value, type: type);
+    final found = _identifyAlong(frame.values[reference.path[0]], component.type, reference.path);
+    if (found.key != null) {
+      return found;
     }
   }
   return _notIdentified;
+}
+
+/// The value at the end of a path of component names, from the value and the type of its first
+/// name, with its type; nothing if a name is not there.
+_Identified _identifyAlong(Object? first, Asn1Type firstType, List<String> path) {
+  var value = first;
+  var type = firstType;
+  for (var k = 1; k < path.length && value != null; k++) {
+    final name = path[k];
+    final inner = type.resolve()?.components.find((c) => c.name == name);
+    value = value is Asn1Element ? value.field(name) : _fieldsOf(value)?[name];
+    if (inner == null) {
+      return _notIdentified;
+    }
+    type = inner.type;
+  }
+  return value != null ? (key: value, type: type) : _notIdentified;
 }
 
 /// The type of a contents constraint that needs nothing else to be known: OCTET STRING
@@ -477,48 +510,11 @@ Object? _defaultInput(Asn1Type position, Asn1Value value, int depth) {
     case Asn1TypeKind.asn1Null:
       return value.kind == Asn1ValueKind.asn1Null ? null : _notAValue;
     case Asn1TypeKind.sequence || Asn1TypeKind.set:
-      // { name value, name value }
-      if (value.kind != Asn1ValueKind.braces || value.elements.length.isOdd) {
-        return _notAValue;
-      }
-      final fields = <String, Object?>{};
-      for (var i = 0; i < value.elements.length; i += 2) {
-        final name = value.elements[i];
-        final c = name.kind == Asn1ValueKind.identifier
-            ? t.components.find((x) => x.name == name.text)
-            : null;
-        if (c == null || fields.containsKey(c.name)) {
-          return _notAValue;
-        }
-        final field = _defaultInput(c.type, value.elements[i + 1], depth + 1);
-        if (field == _notAValue) {
-          return _notAValue;
-        }
-        fields[c.name] = field;
-      }
-      return fields;
+      return _defaultFieldsInput(t, value, depth);
     case Asn1TypeKind.sequenceOf || Asn1TypeKind.setOf:
-      if (value.kind != Asn1ValueKind.braces || t.elementType == null) {
-        return _notAValue;
-      }
-      final items = <Object?>[];
-      for (final item in value.elements) {
-        final one = _defaultInput(t.elementType!, item, depth + 1);
-        if (one == _notAValue) {
-          return _notAValue;
-        }
-        items.add(one);
-      }
-      return items;
+      return _defaultItemsInput(t, value, depth);
     case Asn1TypeKind.choice:
-      final alternative = value.kind == Asn1ValueKind.choice
-          ? t.components.find((x) => x.name == value.text)
-          : null;
-      if (alternative == null) {
-        return _notAValue;
-      }
-      final chosen = _defaultInput(alternative.type, value.elements[0], depth + 1);
-      return chosen == _notAValue ? _notAValue : Asn1Choice(alternative.name, chosen);
+      return _defaultChoiceInput(t, value, depth);
     case Asn1TypeKind.time when value.kind == Asn1ValueKind.string:
       return value.text; // as written
     case Asn1TypeKind.relativeOid when value.objectIdentifier != null:
@@ -530,17 +526,72 @@ Object? _defaultInput(Asn1Type position, Asn1Value value, int depth) {
           int.parse(value.text.substring(i, i + 8), radix: 2)
       ]);
     default:
-      if ((t.kind == Asn1TypeKind.objectIdentifier || t.kind == Asn1TypeKind.relativeOid) &&
-          value.objectIdentifier == null) {
-        // Inside another value: the numbers alone.
-        return value.kind == Asn1ValueKind.braces &&
-                value.elements.length >= (t.kind == Asn1TypeKind.relativeOid ? 1 : 2) &&
-                value.elements.every((e) => e.number != null)
-            ? value.elements.map((e) => e.number!.toString()).join('.')
-            : _notAValue;
-      }
-      return _defaultValueOf(t, value).value ?? _notAValue;
+      return _defaultPlainInput(t, value);
   }
+}
+
+/// [_defaultInput] for a SEQUENCE or SET: { name value, name value } as a map.
+Object? _defaultFieldsInput(Asn1Type t, Asn1Value value, int depth) {
+  if (value.kind != Asn1ValueKind.braces || value.elements.length.isOdd) {
+    return _notAValue;
+  }
+  final fields = <String, Object?>{};
+  for (var i = 0; i < value.elements.length; i += 2) {
+    final name = value.elements[i];
+    final c = name.kind == Asn1ValueKind.identifier
+        ? t.components.find((x) => x.name == name.text)
+        : null;
+    if (c == null || fields.containsKey(c.name)) {
+      return _notAValue;
+    }
+    final field = _defaultInput(c.type, value.elements[i + 1], depth + 1);
+    if (field == _notAValue) {
+      return _notAValue;
+    }
+    fields[c.name] = field;
+  }
+  return fields;
+}
+
+/// [_defaultInput] for a SEQUENCE OF or SET OF: the items as a list.
+Object? _defaultItemsInput(Asn1Type t, Asn1Value value, int depth) {
+  if (value.kind != Asn1ValueKind.braces || t.elementType == null) {
+    return _notAValue;
+  }
+  final items = <Object?>[];
+  for (final item in value.elements) {
+    final one = _defaultInput(t.elementType!, item, depth + 1);
+    if (one == _notAValue) {
+      return _notAValue;
+    }
+    items.add(one);
+  }
+  return items;
+}
+
+/// [_defaultInput] for a CHOICE: the alternative written, with its value.
+Object? _defaultChoiceInput(Asn1Type t, Asn1Value value, int depth) {
+  final alternative =
+      value.kind == Asn1ValueKind.choice ? t.components.find((x) => x.name == value.text) : null;
+  if (alternative == null) {
+    return _notAValue;
+  }
+  final chosen = _defaultInput(alternative.type, value.elements[0], depth + 1);
+  return chosen == _notAValue ? _notAValue : Asn1Choice(alternative.name, chosen);
+}
+
+/// [_defaultInput] for the types whose values have no values inside.
+Object? _defaultPlainInput(Asn1Type t, Asn1Value value) {
+  if ((t.kind == Asn1TypeKind.objectIdentifier || t.kind == Asn1TypeKind.relativeOid) &&
+      value.objectIdentifier == null) {
+    // Inside another value: the numbers alone.
+    return value.kind == Asn1ValueKind.braces &&
+            value.elements.length >= (t.kind == Asn1TypeKind.relativeOid ? 1 : 2) &&
+            value.elements.every((e) => e.number != null)
+        ? value.elements.map((e) => e.number!.toString()).join('.')
+        : _notAValue;
+  }
+  return _defaultValueOf(t, value).value ?? _notAValue;
 }
 
 final BigInt _maxRealExponent = BigInt.from(100000);
@@ -554,101 +605,125 @@ Object? _realInput(Asn1Value value) {
     case Asn1ValueKind.real:
       return double.tryParse(value.text) ?? double.nan;
     case Asn1ValueKind.special:
-      return value.text == 'PLUS-INFINITY'
-          ? double.infinity
-          : value.text == 'MINUS-INFINITY'
-              ? double.negativeInfinity
-              : _notAValue;
+      return _realInfinity(value.text);
     case Asn1ValueKind.identifier:
       return value.text == 'NOT-A-NUMBER' ? double.nan : _notAValue;
     case Asn1ValueKind.braces:
-      if (value.elements.length != 6) {
-        return _notAValue;
-      }
-      BigInt? part(int index, String name) {
-        final word = value.elements[index];
-        return word.kind == Asn1ValueKind.identifier && word.text == name
-            ? value.elements[index + 1].number
-            : null;
-      }
-
-      final mantissa = part(0, 'mantissa');
-      final numberBase = part(2, 'base');
-      final exponent = part(4, 'exponent');
-      if (mantissa == null ||
-          numberBase == null ||
-          exponent == null ||
-          exponent > _maxRealExponent ||
-          exponent < -_maxRealExponent) {
-        return _notAValue;
-      }
-      return numberBase == BigInt.from(10)
-          ? double.parse('${mantissa}E$exponent')
-          : numberBase == BigInt.two
-              ? mantissa.toDouble() * math.pow(2.0, exponent.toInt())
-              : _notAValue;
+      return _realFromParts(value);
     default:
       return _notAValue;
   }
 }
 
+/// PLUS-INFINITY or MINUS-INFINITY as a number ([_notAValue] for another word).
+Object? _realInfinity(String word) {
+  if (word == 'PLUS-INFINITY') {
+    return double.infinity;
+  }
+  return word == 'MINUS-INFINITY' ? double.negativeInfinity : _notAValue;
+}
+
+/// The number after the given word of { mantissa m, base b, exponent e }, or null.
+BigInt? _realPart(Asn1Value value, int index, String name) {
+  final word = value.elements[index];
+  return word.kind == Asn1ValueKind.identifier && word.text == name
+      ? value.elements[index + 1].number
+      : null;
+}
+
+/// A REAL written as { mantissa m, base b, exponent e }, with base 2 or 10.
+Object? _realFromParts(Asn1Value value) {
+  if (value.elements.length != 6) {
+    return _notAValue;
+  }
+  final mantissa = _realPart(value, 0, 'mantissa');
+  final numberBase = _realPart(value, 2, 'base');
+  final exponent = _realPart(value, 4, 'exponent');
+  if (mantissa == null ||
+      numberBase == null ||
+      exponent == null ||
+      exponent > _maxRealExponent ||
+      exponent < -_maxRealExponent) {
+    return _notAValue;
+  }
+  if (numberBase == BigInt.from(10)) {
+    return double.parse('${mantissa}E$exponent');
+  }
+  return numberBase == BigInt.two
+      ? mantissa.toDouble() * math.pow(2.0, exponent.toInt())
+      : _notAValue;
+}
+
 /// The value of a DEFAULT, as the decoder would give it (null if it can't be represented).
 ({Object? value, String? named}) _defaultValueOf(Asn1Type? type, Asn1Value value) {
-  ({Object? value, String? named}) plain(Object? result) => (value: result, named: null);
   switch (type?.kind) {
     case Asn1TypeKind.boolean:
-      return plain(value.kind == Asn1ValueKind.boolean ? value.text == 'TRUE' : null);
+      return _plainDefault(value.kind == Asn1ValueKind.boolean ? value.text == 'TRUE' : null);
     case Asn1TypeKind.integer || Asn1TypeKind.enumerated:
       final n = value.number;
       return n != null
           ? (value: n, named: type!.namedNumbers.find((x) => x.number == n)?.name)
-          : plain(null);
+          : _plainDefault(null);
     case Asn1TypeKind.objectIdentifier:
-      return plain(value.objectIdentifier);
+      return _plainDefault(value.objectIdentifier);
     case Asn1TypeKind.bitString:
-      if (value.kind == Asn1ValueKind.hexString) {
-        return plain(BitString(_hexBytes(value.text), value.text.length % 2 * 4));
-      }
-      if (value.kind == Asn1ValueKind.braces) {
-        // { read, write }: the bits with those names (X.680 22.13), up to the last one.
-        final positions = <int>[];
-        for (final item in value.elements) {
-          final bit = item.kind == Asn1ValueKind.identifier
-              ? type!.namedNumbers.find((x) => x.name == item.text)
-              : null;
-          if (bit == null || bit.number < BigInt.zero || bit.number > _maxDefaultBit) {
-            return plain(null);
-          }
-          positions.add(bit.number.toInt());
-        }
-        if (positions.isEmpty) {
-          return plain(BitString(Uint8List(0)));
-        }
-        final last = positions.reduce(math.max);
-        final named = Uint8List((last >> 3) + 1);
-        for (final position in positions) {
-          named[position >> 3] |= 0x80 >> (position % 8);
-        }
-        return plain(BitString(named, 7 - last % 8));
-      }
-      if (value.kind != Asn1ValueKind.binaryString) {
-        return plain(null);
-      }
-      final bits = value.text;
-      final bytes = Uint8List((bits.length + 7) >> 3);
-      for (var i = 0; i < bits.length; i++) {
-        if (bits[i] == '1') {
-          bytes[i >> 3] |= 0x80 >> (i % 8);
-        }
-      }
-      return plain(BitString(bytes, (8 - bits.length % 8) % 8));
+      return _plainDefault(_defaultBitString(type!, value));
     case Asn1TypeKind.octetString:
-      return plain(value.kind == Asn1ValueKind.hexString ? _hexBytes(value.text) : null);
+      return _plainDefault(value.kind == Asn1ValueKind.hexString ? _hexBytes(value.text) : null);
     case Asn1TypeKind.characterString:
-      return plain(value.kind == Asn1ValueKind.string ? value.text : null);
+      return _plainDefault(value.kind == Asn1ValueKind.string ? value.text : null);
     default:
-      return plain(null);
+      return _plainDefault(null);
   }
+}
+
+/// A DEFAULT that is not a named number.
+({Object? value, String? named}) _plainDefault(Object? result) => (value: result, named: null);
+
+/// The DEFAULT of a BIT STRING: hexadecimal, binary, or the names of the bits set; null if it is
+/// none of these.
+BitString? _defaultBitString(Asn1Type type, Asn1Value value) {
+  if (value.kind == Asn1ValueKind.hexString) {
+    return BitString(_hexBytes(value.text), value.text.length % 2 * 4);
+  }
+  if (value.kind == Asn1ValueKind.braces) {
+    return _defaultNamedBits(type, value);
+  }
+  if (value.kind != Asn1ValueKind.binaryString) {
+    return null;
+  }
+  final bits = value.text;
+  final bytes = Uint8List((bits.length + 7) >> 3);
+  for (var i = 0; i < bits.length; i++) {
+    if (bits[i] == '1') {
+      bytes[i >> 3] |= 0x80 >> (i % 8);
+    }
+  }
+  return BitString(bytes, (8 - bits.length % 8) % 8);
+}
+
+/// { read, write }: the bits with those names (X.680 22.13), up to the last one; null if a name
+/// is not one of the type.
+BitString? _defaultNamedBits(Asn1Type type, Asn1Value value) {
+  final positions = <int>[];
+  for (final item in value.elements) {
+    final bit = item.kind == Asn1ValueKind.identifier
+        ? type.namedNumbers.find((x) => x.name == item.text)
+        : null;
+    if (bit == null || bit.number < BigInt.zero || bit.number > _maxDefaultBit) {
+      return null;
+    }
+    positions.add(bit.number.toInt());
+  }
+  if (positions.isEmpty) {
+    return BitString(Uint8List(0));
+  }
+  final last = positions.reduce(math.max);
+  final named = Uint8List((last >> 3) + 1);
+  for (final position in positions) {
+    named[position >> 3] |= 0x80 >> (position % 8);
+  }
+  return BitString(named, 7 - last % 8);
 }
 
 // A named bit of a DEFAULT written by names is not looked for further than this.

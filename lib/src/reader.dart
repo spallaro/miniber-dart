@@ -165,53 +165,68 @@ final class _Reader {
     if (rules != null) {
       _checkHeader(node, rules);
     }
-    final contentsStart = pos;
     if (noData) {
-      // Source data contains only tags and lengths: nothing to skip.
-      node._setContents(noBytes());
-      node._noData = true;
-      if (rules != null) {
-        // What identifier and length octets say by themselves.
-        if (node._indefiniteLength && !node.isConstructed) {
-          throw Asn1ParseException(
-              'Indefinite length is not allowed for a primitive encoding (offset ${node._offset}).');
-        }
-        _checkWithoutContents(node, rules, this);
-      }
-      return node;
+      return _withoutData(node, rules);
     }
     if (node.isConstructed && depth >= maxDepth && (node._indefiniteLength || node._length > 0)) {
       throw _LimitExceeded('Maximum nesting depth ($maxDepth) exceeded (offset ${node._offset}).');
     }
     if (node._indefiniteLength) {
-      // 8.1.3.2 a): indefinite form only for constructed encodings.
-      if (!node.isConstructed) {
+      return _readIndefinite(node, end, depth, rules);
+    }
+    return _readDefinite(node, end, depth, rules);
+  }
+
+  /// Ends a node read with DecodeOptions.noData, whose contents are not in the data.
+  Node _withoutData(Node node, EncodingRules? rules) {
+    // Source data contains only tags and lengths: nothing to skip.
+    node._setContents(noBytes());
+    node._noData = true;
+    if (rules != null) {
+      // What identifier and length octets say by themselves.
+      if (node._indefiniteLength && !node.isConstructed) {
         throw Asn1ParseException(
             'Indefinite length is not allowed for a primitive encoding (offset ${node._offset}).');
       }
-      // 8.1.5: contents are a sequence of TLVs, terminated by the end-of-contents octets (00 00).
-      final children = <Node>[];
-      for (;;) {
-        if (pos >= end) {
-          throw UnexpectedEndOfStreamException();
-        }
-        if (data[pos] == 0x00 && pos + 1 < end && data[pos + 1] == 0x00) {
-          break;
-        }
-        children.add(readNode(end, depth + 1));
-      }
-      node._length = pos - contentsStart;
-      node._setContentsRange(data, contentsStart, node._length);
-      if (children.isNotEmpty) {
-        node._inner = Nodes._(children);
-      }
-      // Skip end-of-contents octets.
-      pos += 2;
-      if (rules != null) {
-        _checkContents(node, rules, data, baseOffset);
-      }
-      return node;
+      _checkWithoutContents(node, rules, this);
     }
+    return node;
+  }
+
+  /// Reads the contents of a node of indefinite length, up to its end-of-contents octets.
+  Node _readIndefinite(Node node, int end, int depth, EncodingRules? rules) {
+    // 8.1.3.2 a): indefinite form only for constructed encodings.
+    if (!node.isConstructed) {
+      throw Asn1ParseException(
+          'Indefinite length is not allowed for a primitive encoding (offset ${node._offset}).');
+    }
+    // 8.1.5: contents are a sequence of TLVs, terminated by the end-of-contents octets (00 00).
+    final contentsStart = pos;
+    final children = <Node>[];
+    for (;;) {
+      if (pos >= end) {
+        throw UnexpectedEndOfStreamException();
+      }
+      if (data[pos] == 0x00 && pos + 1 < end && data[pos + 1] == 0x00) {
+        break;
+      }
+      children.add(readNode(end, depth + 1));
+    }
+    node._length = pos - contentsStart;
+    node._setContentsRange(data, contentsStart, node._length);
+    if (children.isNotEmpty) {
+      node._inner = Nodes._(children);
+    }
+    // Skip end-of-contents octets.
+    pos += 2;
+    if (rules != null) {
+      _checkContents(node, rules, data, baseOffset);
+    }
+    return node;
+  }
+
+  /// Reads the contents of a node of definite length, with its inner nodes.
+  Node _readDefinite(Node node, int end, int depth, EncodingRules? rules) {
     if (node._length > end - pos) {
       throw UnexpectedEndOfStreamException();
     }

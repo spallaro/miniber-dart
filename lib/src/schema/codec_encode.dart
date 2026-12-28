@@ -206,6 +206,14 @@ Asn1Time? _timeGiven(Asn1Type? definition, Object? given) {
   };
 }
 
+/// The text given for a type whose values are written as one.
+String _textGiven(Object? value, String path, String expected) {
+  if (value is! String) {
+    throw _expected(path, expected, value);
+  }
+  return value;
+}
+
 final class _SchemaEncoder {
   // Contents constraints inside contents constraints, the levels being built.
   var _containedLevels = 0;
@@ -259,99 +267,118 @@ final class _SchemaEncoder {
       case Asn1TypeKind.bitString:
         return Node.bitString(_withoutTrailingZeroBits(t, position, _toBitString(t, value, path)));
       case Asn1TypeKind.octetString:
-        if (value is Uint8List) {
-          return Node.octetString(value);
-        }
-        final contained =
-            value != null && _containedLevels < _maxContainedDepth ? _containedOf(position) : null;
-        if (contained != null && _tableOf(contained) == null) {
-          // OCTET STRING (CONTAINING Type), given the value: its DER encoding. A type can be the
-          // contents of itself: after the levels decoding reads, the octets must be given.
-          _containedLevels++;
-          try {
-            return Node.octetString(tree.encode([build(contained, value, path)], EncodingRules.der));
-          } finally {
-            _containedLevels--;
-          }
-        }
-        throw _expected(path, 'Uint8List', value);
+        return _octetStringBody(position, value, path);
       case Asn1TypeKind.objectIdentifier:
-        if (value is! String) {
-          throw _expected(path, 'String (dotted OBJECT IDENTIFIER)', value);
-        }
-        return _guardBuild(path, () => Node.objectIdentifier(value));
+        final dotted = _textGiven(value, path, 'String (dotted OBJECT IDENTIFIER)');
+        return _guardBuild(path, () => Node.objectIdentifier(dotted));
       case Asn1TypeKind.relativeOid:
-        if (value is! String) {
-          throw _expected(path, 'String (dotted RELATIVE-OID)', value);
-        }
-        return _guardBuild(path, () => Node.relativeObjectIdentifier(value));
+        final dotted = _textGiven(value, path, 'String (dotted RELATIVE-OID)');
+        return _guardBuild(path, () => Node.relativeObjectIdentifier(dotted));
       case Asn1TypeKind.characterString:
-        if (value is! String) {
-          throw _expected(path, 'String', value);
-        }
-        return _guardBuild(path, () => Node.string(t.universalType!, value));
+        final text = _textGiven(value, path, 'String');
+        return _guardBuild(path, () => Node.string(t.universalType!, text));
       case Asn1TypeKind.time:
-        final time = value is DateTime ? Asn1Time.fromDateTime(value) : value;
-        if (time is Asn1Time && t.universalType == UniversalTypes.utcTime) {
-          return _guardBuild(path, () => Node.utcTimeAt(time));
-        }
-        if (time is Asn1Time && t.universalType == UniversalTypes.generalizedTime) {
-          return _guardBuild(path, () => Node.generalizedTimeAt(time));
-        }
-        if (time is String) {
-          // As written: UTCTime/GeneralizedTime text, or DATE, TIME-OF-DAY... values.
-          return _guardBuild(
-              path,
-              () => Node.primitive(Tag.universal(t.universalType!),
-                  Node.string(UniversalTypes.visibleString, time).contents!));
-        }
-        throw _expected(path, 'Asn1Time or DateTime', value);
+        return _timeBody(t, value, path);
       case Asn1TypeKind.sequence || Asn1TypeKind.set:
         return _constructed(t, value, path);
       case Asn1TypeKind.sequenceOf || Asn1TypeKind.setOf:
-        final list = _listOf(value);
-        if (list == null) {
-          throw _expected(path, 'a list of values', value);
-        }
-        final nodes = <Node>[];
-        var i = 0;
-        for (final item in list) {
-          nodes.add(build(t.elementType!, item, '$path[${i++}]'));
-        }
-        return t.kind == Asn1TypeKind.setOf ? Node.setOf(nodes) : Node.sequence(nodes);
+        return _listBody(t, value, path);
       case Asn1TypeKind.choice:
-        final String alternative;
-        final Object? chosen;
-        final pairs = value is Asn1Choice ? null : _fieldsOf(value);
-        if (value is Asn1Choice) {
-          alternative = value.alternative;
-          chosen = value.value;
-        } else if (pairs != null && pairs.length == 1) {
-          // A map with one entry: the alternative and its value.
-          alternative = pairs.keys.first;
-          chosen = pairs.values.first;
-        } else if (value is Node && t.isExtensible) {
-          return value; // unknown alternative kept from decoding
-        } else {
-          throw _expected(path, 'Asn1Choice', value);
-        }
-        final name = _componentName(t, alternative) ?? alternative;
-        final c = t.components.find((x) => x.name == name);
-        if (c == null) {
-          throw ArgumentError('$path: ${shortened(alternative)} is not an alternative of $t.');
-        }
-        return build(c.type, chosen, '$path.${c.name}');
+        return _choiceBody(t, value, path);
       default:
-        // A number for a REAL; a Node or its encoding are still accepted.
-        if (t.kind == Asn1TypeKind.real && value is num) {
-          return Node.real(value.toDouble());
-        }
-        if (t.kind == Asn1TypeKind.real && value is BigInt) {
-          return Node.real(value.toDouble());
-        }
-        // ANY, open types, REAL, EXTERNAL...: an already built node, or its encoding.
-        return _rawNode(value, path, '$t has no typed representation');
+        return _untypedBody(t, value, path);
     }
+  }
+
+  /// An OCTET STRING: the octets or, with a contents constraint, the value to encode in them.
+  Node _octetStringBody(Asn1Type position, Object? value, String path) {
+    if (value is Uint8List) {
+      return Node.octetString(value);
+    }
+    final contained =
+        value != null && _containedLevels < _maxContainedDepth ? _containedOf(position) : null;
+    if (contained != null && _tableOf(contained) == null) {
+      // OCTET STRING (CONTAINING Type), given the value: its DER encoding. A type can be the
+      // contents of itself: after the levels decoding reads, the octets must be given.
+      _containedLevels++;
+      try {
+        return Node.octetString(tree.encode([build(contained, value, path)], EncodingRules.der));
+      } finally {
+        _containedLevels--;
+      }
+    }
+    throw _expected(path, 'Uint8List', value);
+  }
+
+  /// A time: an [Asn1Time] or a [DateTime], or the text as written.
+  Node _timeBody(Asn1Type t, Object? value, String path) {
+    final time = value is DateTime ? Asn1Time.fromDateTime(value) : value;
+    if (time is Asn1Time && t.universalType == UniversalTypes.utcTime) {
+      return _guardBuild(path, () => Node.utcTimeAt(time));
+    }
+    if (time is Asn1Time && t.universalType == UniversalTypes.generalizedTime) {
+      return _guardBuild(path, () => Node.generalizedTimeAt(time));
+    }
+    if (time is String) {
+      // As written: UTCTime/GeneralizedTime text, or DATE, TIME-OF-DAY... values.
+      return _guardBuild(
+          path,
+          () => Node.primitive(Tag.universal(t.universalType!),
+              Node.string(UniversalTypes.visibleString, time).contents!));
+    }
+    throw _expected(path, 'Asn1Time or DateTime', value);
+  }
+
+  /// A SEQUENCE OF or SET OF: the items of a list.
+  Node _listBody(Asn1Type t, Object? value, String path) {
+    final list = _listOf(value);
+    if (list == null) {
+      throw _expected(path, 'a list of values', value);
+    }
+    final nodes = <Node>[];
+    var i = 0;
+    for (final item in list) {
+      nodes.add(build(t.elementType!, item, '$path[${i++}]'));
+    }
+    return t.kind == Asn1TypeKind.setOf ? Node.setOf(nodes) : Node.sequence(nodes);
+  }
+
+  /// A CHOICE: an [Asn1Choice], or a map with one entry.
+  Node _choiceBody(Asn1Type t, Object? value, String path) {
+    final String alternative;
+    final Object? chosen;
+    final pairs = value is Asn1Choice ? null : _fieldsOf(value);
+    if (value is Asn1Choice) {
+      alternative = value.alternative;
+      chosen = value.value;
+    } else if (pairs != null && pairs.length == 1) {
+      // A map with one entry: the alternative and its value.
+      alternative = pairs.keys.first;
+      chosen = pairs.values.first;
+    } else if (value is Node && t.isExtensible) {
+      return value; // unknown alternative kept from decoding
+    } else {
+      throw _expected(path, 'Asn1Choice', value);
+    }
+    final name = _componentName(t, alternative) ?? alternative;
+    final c = t.components.find((x) => x.name == name);
+    if (c == null) {
+      throw ArgumentError('$path: ${shortened(alternative)} is not an alternative of $t.');
+    }
+    return build(c.type, chosen, '$path.${c.name}');
+  }
+
+  /// The types without a typed representation; a REAL can be given as a number.
+  Node _untypedBody(Asn1Type t, Object? value, String path) {
+    // A number for a REAL; a Node or its encoding are still accepted.
+    if (t.kind == Asn1TypeKind.real && value is num) {
+      return Node.real(value.toDouble());
+    }
+    if (t.kind == Asn1TypeKind.real && value is BigInt) {
+      return Node.real(value.toDouble());
+    }
+    // ANY, open types, REAL, EXTERNAL...: an already built node, or its encoding.
+    return _rawNode(value, path, '$t has no typed representation');
   }
 
   Node _constructed(Asn1Type t, Object? value, String path) {
@@ -413,35 +440,43 @@ final class _SchemaEncoder {
       return value;
     }
     final definition = c.type.resolve();
-    Asn1Type? found(Asn1Type? open) => open != null
-        ? _typeFromTable(open, (reference) => _identifyIn(_building, reference)).type
-        : null;
     switch (definition?.kind) {
       case Asn1TypeKind.openType:
-        final type = found(_tableOf(c.type));
+        final type = _tableTypeOf(_tableOf(c.type));
         return type != null ? build(type, value, path) : value;
       case Asn1TypeKind.octetString:
-        final contained = found(_tableOf(_containedOf(c.type)));
+        final contained = _tableTypeOf(_tableOf(_containedOf(c.type)));
         return contained != null
             ? tree.encode([build(contained, value, path)], EncodingRules.der)
             : value;
       case Asn1TypeKind.sequenceOf || Asn1TypeKind.setOf:
-        final list = _listOf(value);
-        if (list == null) {
-          return value;
-        }
-        final itemType = found(_tableOf(definition!.elementType));
-        if (itemType == null) {
-          return value;
-        }
-        final built = <Object?>[];
-        for (final item in list) {
-          built.add(_isEncoded(item) ? item : build(itemType, item, '$path[${built.length}]'));
-        }
-        return built;
+        return _itemsWithTable(definition!, value, path);
       default:
         return value;
     }
+  }
+
+  /// The type the object set of an open type gives, for the values being built; null if the
+  /// position is not one, or the set gives none.
+  Asn1Type? _tableTypeOf(Asn1Type? open) => open != null
+      ? _typeFromTable(open, (reference) => _identifyIn(_building, reference)).type
+      : null;
+
+  /// [_withTable] for the items of a SEQUENCE OF or SET OF.
+  Object? _itemsWithTable(Asn1Type definition, Object? value, String path) {
+    final list = _listOf(value);
+    if (list == null) {
+      return value;
+    }
+    final itemType = _tableTypeOf(_tableOf(definition.elementType));
+    if (itemType == null) {
+      return value;
+    }
+    final built = <Object?>[];
+    for (final item in list) {
+      built.add(_isEncoded(item) ? item : build(itemType, item, '$path[${built.length}]'));
+    }
+    return built;
   }
 }
 

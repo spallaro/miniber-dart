@@ -139,6 +139,46 @@ void _checkWithoutContents(Node node, EncodingRules rules, _Reader reader) {
   final type = node._tagNumber;
   switch (type) {
     case 1: // BOOLEAN
+    case 2: // INTEGER
+    case 10: // ENUMERATED
+    case 5: // NULL
+    case 6: // OBJECT IDENTIFIER
+    case 13: // RELATIVE-OID
+    case 9: // REAL
+      _checkSimpleWithoutContents(node, rules, type);
+    case 0: // end-of-contents
+      _checkEndOfContents(node, rules, reader);
+    case 16: // SEQUENCE
+      _constructedForm(node, rules, '8.9.1');
+    case 17: // SET
+      _constructedForm(node, rules, '8.11.1');
+    case 8: // EXTERNAL
+      _constructedForm(node, rules, '8.18.1');
+    case 11: // EMBEDDED PDV
+      _constructedForm(node, rules, '8.17.1');
+    case 29: // CHARACTER STRING
+      _constructedForm(node, rules, '8.24.1');
+    case 14: // TIME
+    case 31: // DATE
+    case 32: // TIME-OF-DAY
+    case 33: // DATE-TIME
+    case 34: // DURATION
+      _primitiveForm(node, rules, '8.26');
+      if (node._length == 0) {
+        _checkTimeText(node, rules, noBytes());
+      }
+    case 35: // OID-IRI
+    case 36: // RELATIVE-OID-IRI
+      _primitiveForm(node, rules, type == 35 ? '8.21.1' : '8.22.1');
+    default:
+      _checkStringWithoutContents(node, rules, type);
+  }
+}
+
+/// The form and the length of a simple type whose contents are not in the data.
+void _checkSimpleWithoutContents(Node node, EncodingRules rules, int type) {
+  switch (type) {
+    case 1: // BOOLEAN
       _primitiveForm(node, rules, '8.2.1');
       if (node._length != 1) {
         _fail(node, rules, 'BOOLEAN must have one contents octet (8.2.1)');
@@ -166,55 +206,38 @@ void _checkWithoutContents(Node node, EncodingRules rules, _Reader reader) {
       }
     case 9: // REAL
       _primitiveForm(node, rules, '8.5.1');
-    case 0: // end-of-contents
-      // The two octets 00 00 that end an indefinite length; anything else is out of place.
-      if (node.isConstructed ||
-          node._indefiniteLength ||
-          node._length != 0 ||
-          node._lengthOctetCount != 1 ||
-          node._identifierOctetCount != 1 ||
-          reader.openIndefinite == 0) {
-        _fail(node, rules, 'end-of-contents octets out of an indefinite-length encoding (8.1.5)');
-      }
-      reader.openIndefinite--;
-    case 16: // SEQUENCE
-      _constructedForm(node, rules, '8.9.1');
-    case 17: // SET
-      _constructedForm(node, rules, '8.11.1');
-    case 8: // EXTERNAL
-      _constructedForm(node, rules, '8.18.1');
-    case 11: // EMBEDDED PDV
-      _constructedForm(node, rules, '8.17.1');
-    case 29: // CHARACTER STRING
-      _constructedForm(node, rules, '8.24.1');
-    case 14: // TIME
-    case 31: // DATE
-    case 32: // TIME-OF-DAY
-    case 33: // DATE-TIME
-    case 34: // DURATION
-      _primitiveForm(node, rules, '8.26');
-      if (node._length == 0) {
-        _checkTimeText(node, rules, noBytes());
-      }
-    case 35: // OID-IRI
-    case 36: // RELATIVE-OID-IRI
-      _primitiveForm(node, rules, type == 35 ? '8.21.1' : '8.22.1');
-    default:
-      if (!isStringType(type)) {
-        _fail(node, rules, 'universal tag number $type is not assigned (X.680, table 1)');
-      }
-      if (node.isConstructed) {
-        if (rules == EncodingRules.der) {
-          _fail(node, rules, 'strings must use the primitive form (10.2)');
-        }
-        break; // CER: the segments are not there to be counted
-      }
-      if (rules == EncodingRules.cer && node._length > _cerSegmentSize) {
-        _fail(node, rules, 'strings longer than 1000 octets must be constructed (9.2)');
-      }
-      if (type == 3 && node._length == 0) {
-        _fail(node, rules, 'BIT STRING must have the unused bits octet (8.6.2)');
-      }
+  }
+}
+
+/// The two octets 00 00 that end an indefinite length; anything else is out of place.
+void _checkEndOfContents(Node node, EncodingRules rules, _Reader reader) {
+  if (node.isConstructed ||
+      node._indefiniteLength ||
+      node._length != 0 ||
+      node._lengthOctetCount != 1 ||
+      node._identifierOctetCount != 1 ||
+      reader.openIndefinite == 0) {
+    _fail(node, rules, 'end-of-contents octets out of an indefinite-length encoding (8.1.5)');
+  }
+  reader.openIndefinite--;
+}
+
+/// The form and the length of a string whose contents are not in the data.
+void _checkStringWithoutContents(Node node, EncodingRules rules, int type) {
+  if (!isStringType(type)) {
+    _fail(node, rules, 'universal tag number $type is not assigned (X.680, table 1)');
+  }
+  if (node.isConstructed) {
+    if (rules == EncodingRules.der) {
+      _fail(node, rules, 'strings must use the primitive form (10.2)');
+    }
+    return; // CER: the segments are not there to be counted
+  }
+  if (rules == EncodingRules.cer && node._length > _cerSegmentSize) {
+    _fail(node, rules, 'strings longer than 1000 octets must be constructed (9.2)');
+  }
+  if (type == 3 && node._length == 0) {
+    _fail(node, rules, 'BIT STRING must have the unused bits octet (8.6.2)');
   }
 }
 
@@ -285,22 +308,7 @@ void _checkReal(Node node, EncodingRules rules) {
   }
   final first = c[0];
   if ((first & 0x80) == 0) {
-    if ((first & 0x40) != 0) {
-      // Special values: one octet, checked when the value is read.
-      node.readReal();
-      return;
-    }
-    if (first != 0x03) {
-      _fail(node, rules, 'a decimal REAL must use the NR3 form (11.3.2)');
-    }
-    if (!_isCanonicalDecimal(c)) {
-      _fail(
-          node,
-          rules,
-          'a decimal REAL must be written as mantissa, ".E" and exponent, with no digit, sign '
-          'or space that can be left out (11.3.2)');
-    }
-    node.readReal();
+    _checkDecimalReal(node, rules, c);
     return;
   }
   if ((first & 0x30) != 0) {
@@ -310,7 +318,33 @@ void _checkReal(Node node, EncodingRules rules) {
     _fail(node, rules, 'a binary REAL must not use a scaling factor (11.3.1)');
   }
   node.readReal(); // the octets are all there
-  final format = first & 0x03;
+  _checkBinaryRealOctets(node, rules, c);
+}
+
+/// A REAL that is not binary: a special value, or a decimal one in its canonical form.
+void _checkDecimalReal(Node node, EncodingRules rules, Uint8List c) {
+  final first = c[0];
+  if ((first & 0x40) != 0) {
+    // Special values: one octet, checked when the value is read.
+    node.readReal();
+    return;
+  }
+  if (first != 0x03) {
+    _fail(node, rules, 'a decimal REAL must use the NR3 form (11.3.2)');
+  }
+  if (!_isCanonicalDecimal(c)) {
+    _fail(
+        node,
+        rules,
+        'a decimal REAL must be written as mantissa, ".E" and exponent, with no digit, sign '
+        'or space that can be left out (11.3.2)');
+  }
+  node.readReal();
+}
+
+/// The exponent and the mantissa of a binary REAL, which have one way to be written (11.3.1).
+void _checkBinaryRealOctets(Node node, EncodingRules rules, Uint8List c) {
+  final format = c[0] & 0x03;
   final exponentStart = format == 3 ? 2 : 1;
   final exponentLength = format == 3 ? c[1] : format + 1;
   // 8.5.7.4: one, two or three exponent octets have their own formats; the fourth only for
@@ -342,12 +376,7 @@ void _checkInteger(Node node, EncodingRules rules) {
 void _checkString(Node node, EncodingRules rules, int type) {
   final bitString = type == UniversalTypes.bitString.number;
   if (!node.isConstructed) {
-    if (rules == EncodingRules.cer && node._length > _cerSegmentSize) {
-      _fail(node, rules, 'strings longer than 1000 octets must be constructed (9.2)');
-    }
-    if (bitString) {
-      _checkUnusedBits(node, rules, node._view);
-    }
+    _checkPrimitiveString(node, rules, bitString);
     return;
   }
   if (rules == EncodingRules.der) {
@@ -360,32 +389,7 @@ void _checkString(Node node, EncodingRules rules, int type) {
   final segments = node.nodes?._items ?? const <Node>[];
   var total = bitString ? 1 : 0;
   for (var i = 0; i < segments.length; i++) {
-    final segment = segments[i];
-    if (segment.isConstructed ||
-        segment._tagClass != Classes.universal ||
-        segment._tagNumber != segmentType) {
-      _fail(
-          segment,
-          rules,
-          'segments of a constructed ${universalName(type)} must be primitive '
-          '${universalName(segmentType)} (9.2)');
-    }
-    if (i < segments.length - 1 && segment._length != _cerSegmentSize) {
-      _fail(segment, rules,
-          'every segment but the last must have 1000 contents octets, found ${segment._length} (9.2)');
-    }
-    if (bitString) {
-      final c = segment._view;
-      if (c.isEmpty || (i < segments.length - 1 && c[0] != 0)) {
-        _fail(segment, rules, 'only the last BIT STRING segment can have unused bits (8.6.4)');
-      }
-      if (i == segments.length - 1) {
-        _checkUnusedBits(segment, rules, c);
-      }
-      total += c.length - 1;
-    } else {
-      total += segment._length;
-    }
+    total += _checkSegment(segments[i], rules, type, segmentType, i == segments.length - 1);
   }
   if (total <= _cerSegmentSize) {
     _fail(node, rules, 'strings of up to 1000 octets must be primitive (9.2)');
@@ -395,6 +399,44 @@ void _checkString(Node node, EncodingRules rules, int type) {
     // The same value without this segment is the one way to write it.
     _fail(last, rules, 'the last segment must not be empty (9.2)');
   }
+}
+
+/// A string in the primitive form: short enough for CER, and with valid unused bits.
+void _checkPrimitiveString(Node node, EncodingRules rules, bool bitString) {
+  if (rules == EncodingRules.cer && node._length > _cerSegmentSize) {
+    _fail(node, rules, 'strings longer than 1000 octets must be constructed (9.2)');
+  }
+  if (bitString) {
+    _checkUnusedBits(node, rules, node._view);
+  }
+}
+
+/// A segment of a constructed string (9.2); gives the octets of the string that it holds.
+int _checkSegment(Node segment, EncodingRules rules, int type, int segmentType, bool isLast) {
+  if (segment.isConstructed ||
+      segment._tagClass != Classes.universal ||
+      segment._tagNumber != segmentType) {
+    _fail(
+        segment,
+        rules,
+        'segments of a constructed ${universalName(type)} must be primitive '
+        '${universalName(segmentType)} (9.2)');
+  }
+  if (!isLast && segment._length != _cerSegmentSize) {
+    _fail(segment, rules,
+        'every segment but the last must have 1000 contents octets, found ${segment._length} (9.2)');
+  }
+  if (type != UniversalTypes.bitString.number) {
+    return segment._length;
+  }
+  final c = segment._view;
+  if (c.isEmpty || (!isLast && c[0] != 0)) {
+    _fail(segment, rules, 'only the last BIT STRING segment can have unused bits (8.6.4)');
+  }
+  if (isLast) {
+    _checkUnusedBits(segment, rules, c);
+  }
+  return c.length - 1;
 }
 
 void _checkCharacters(Node node, EncodingRules rules, int type) {

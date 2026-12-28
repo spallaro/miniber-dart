@@ -99,11 +99,36 @@ const int _maxOidArcDigits = 135;
 
 Uint8List _oidContents(String value, bool relative) {
   final typeName = relative ? 'RELATIVE-OID' : 'OBJECT IDENTIFIER';
-  ArgumentError invalid() => ArgumentError('Invalid $typeName "${shortened(value)}".');
+  final arcs = _oidArcs(value, typeName);
+  List<BigInt> subidentifiers;
+  if (relative) {
+    subidentifiers = arcs;
+  } else {
+    // X.660: first arc 0, 1 or 2; under 0 and 1, the second arc is at most 39.
+    final two = BigInt.two;
+    if (arcs.length < 2 || arcs[0] > two || (arcs[0] < two && arcs[1] > BigInt.from(39))) {
+      throw _invalidOid(typeName, value);
+    }
+    subidentifiers = [arcs[0] * BigInt.from(40) + arcs[1], ...arcs.skip(2)];
+  }
+  final ret = ByteWriter();
+  final mask = BigInt.from(0x7f);
+  for (final sub in subidentifiers) {
+    _pushSubidentifier(ret, sub, mask, value, typeName);
+  }
+  return ret.toBytes();
+}
+
+/// The error for a text that is not an OBJECT IDENTIFIER or a RELATIVE-OID.
+ArgumentError _invalidOid(String typeName, String value) =>
+    ArgumentError('Invalid $typeName "${shortened(value)}".');
+
+/// The arcs written in the text of an OBJECT IDENTIFIER or a RELATIVE-OID, as numbers.
+List<BigInt> _oidArcs(String value, String typeName) {
   final arcs = <BigInt>[];
   for (final part in value.split('.')) {
     if (!_digits.hasMatch(part) || (part.length > 1 && part[0] == '0')) {
-      throw invalid();
+      throw _invalidOid(typeName, value);
     }
     if (part.length > _maxOidArcDigits) {
       // Before it is read: reading a number takes a time that grows with the square of its
@@ -113,35 +138,24 @@ Uint8List _oidContents(String value, bool relative) {
     }
     arcs.add(BigInt.parse(part));
   }
-  List<BigInt> subidentifiers;
-  if (relative) {
-    subidentifiers = arcs;
-  } else {
-    // X.660: first arc 0, 1 or 2; under 0 and 1, the second arc is at most 39.
-    final two = BigInt.two;
-    if (arcs.length < 2 || arcs[0] > two || (arcs[0] < two && arcs[1] > BigInt.from(39))) {
-      throw invalid();
-    }
-    subidentifiers = [arcs[0] * BigInt.from(40) + arcs[1], ...arcs.skip(2)];
+  return arcs;
+}
+
+/// Writes one subidentifier in base 128, with bit 8 set on all its octets but the last.
+void _pushSubidentifier(ByteWriter ret, BigInt sub, BigInt mask, String value, String typeName) {
+  final groups = <int>[];
+  var v = sub;
+  do {
+    groups.add((v & mask).toInt());
+    v >>= 7;
+  } while (v > BigInt.zero);
+  if (groups.length > Node.maxOidSubidentifierOctets) {
+    throw ArgumentError.value(shortened(value), 'value',
+        '$typeName arc too large (maximum ${Node.maxOidSubidentifierOctets} octets).');
   }
-  final ret = ByteWriter();
-  final mask = BigInt.from(0x7f);
-  for (final sub in subidentifiers) {
-    final groups = <int>[];
-    var v = sub;
-    do {
-      groups.add((v & mask).toInt());
-      v >>= 7;
-    } while (v > BigInt.zero);
-    if (groups.length > Node.maxOidSubidentifierOctets) {
-      throw ArgumentError.value(shortened(value), 'value',
-          '$typeName arc too large (maximum ${Node.maxOidSubidentifierOctets} octets).');
-    }
-    for (var i = groups.length - 1; i >= 0; i--) {
-      ret.push(groups[i] | (i > 0 ? 0x80 : 0));
-    }
+  for (var i = groups.length - 1; i >= 0; i--) {
+    ret.push(groups[i] | (i > 0 ? 0x80 : 0));
   }
-  return ret.toBytes();
 }
 
 Uint8List _stringContents(UniversalTypes stringType, String value) {
@@ -153,52 +167,72 @@ Uint8List _stringContents(UniversalTypes stringType, String value) {
       }
       return const Utf8Encoder().convert(value);
     case UniversalTypes.bmpString:
-      // BMPString is UCS-2: no characters outside the Basic Multilingual Plane.
-      final ret = Uint8List(value.length * 2);
-      for (var i = 0; i < value.length; i++) {
-        final unit = value.codeUnitAt(i);
-        if (unit >= 0xd800 && unit <= 0xdfff) {
-          throw ArgumentError.value(value, 'value',
-              "BMPString can't hold characters outside the Basic Multilingual Plane.");
-        }
-        ret[i * 2] = unit >> 8;
-        ret[i * 2 + 1] = unit & 0xff;
-      }
-      return ret;
+      return _bmpContents(value);
     case UniversalTypes.universalString:
-      if (_hasUnpairedSurrogate(value)) {
-        throw ArgumentError.value(
-            value, 'value', "UniversalString can't hold an unpaired surrogate.");
-      }
-      final ret = ByteWriter(value.length * 4);
-      for (final point in value.runes) {
-        ret.push(0);
-        ret.push(point >> 16);
-        ret.push((point >> 8) & 0xff);
-        ret.push(point & 0xff);
-      }
-      return ret.toBytes();
+      return _universalStringContents(value);
     case UniversalTypes.numericString:
-      return _oneOctet(stringType, value, (ch) => (ch >= 0x30 && ch <= 0x39) || ch == 0x20);
+      return _oneOctet(stringType, value, _isNumeric);
     case UniversalTypes.printableString:
       return _oneOctet(stringType, value, _isPrintable);
     case UniversalTypes.ia5String:
-      return _oneOctet(stringType, value, (ch) => ch <= 0x7f);
+      return _oneOctet(stringType, value, _isIa5);
     case UniversalTypes.visibleString:
     case UniversalTypes.utcTime:
     case UniversalTypes.generalizedTime:
-      return _oneOctet(stringType, value, (ch) => ch >= 0x20 && ch <= 0x7e);
+      return _oneOctet(stringType, value, _isVisible);
     case UniversalTypes.t61String:
     case UniversalTypes.videotexString:
     case UniversalTypes.graphicString:
     case UniversalTypes.generalString:
     case UniversalTypes.objectDescriptor:
-      return _oneOctet(stringType, value, (ch) => ch <= 0xff);
+      return _oneOctet(stringType, value, _isOneOctet);
     default:
       throw ArgumentError.value(
           stringType, 'stringType', '${stringType.label} is not a character string type.');
   }
 }
+
+/// The contents of a BMPString, which is UCS-2: no characters outside the Basic Multilingual Plane.
+Uint8List _bmpContents(String value) {
+  final ret = Uint8List(value.length * 2);
+  for (var i = 0; i < value.length; i++) {
+    final unit = value.codeUnitAt(i);
+    if (unit >= 0xd800 && unit <= 0xdfff) {
+      throw ArgumentError.value(
+          value, 'value', "BMPString can't hold characters outside the Basic Multilingual Plane.");
+    }
+    ret[i * 2] = unit >> 8;
+    ret[i * 2 + 1] = unit & 0xff;
+  }
+  return ret;
+}
+
+/// The contents of a UniversalString: four octets for each character.
+Uint8List _universalStringContents(String value) {
+  if (_hasUnpairedSurrogate(value)) {
+    throw ArgumentError.value(value, 'value', "UniversalString can't hold an unpaired surrogate.");
+  }
+  final ret = ByteWriter(value.length * 4);
+  for (final point in value.runes) {
+    ret.push(0);
+    ret.push(point >> 16);
+    ret.push((point >> 8) & 0xff);
+    ret.push(point & 0xff);
+  }
+  return ret.toBytes();
+}
+
+/// Whether a character is one of NumericString: a digit or a space.
+bool _isNumeric(int ch) => (ch >= 0x30 && ch <= 0x39) || ch == 0x20;
+
+/// Whether a character is one of IA5String.
+bool _isIa5(int ch) => ch <= 0x7f;
+
+/// Whether a character is one of VisibleString.
+bool _isVisible(int ch) => ch >= 0x20 && ch <= 0x7e;
+
+/// Whether a character fits one octet.
+bool _isOneOctet(int ch) => ch <= 0xff;
 
 bool _hasUnpairedSurrogate(String value) {
   for (var i = 0; i < value.length; i++) {
@@ -265,58 +299,64 @@ double? _parseDecimal(String text) {
 // The text as a sign, digits, a point, digits and an exponent, when it is a sign, digits with a
 // point somewhere among them, and an exponent; the digits are the only part that must be there.
 String? _decimalOf(String text) {
-  bool isDigit(int index) {
-    if (index >= text.length) {
-      return false;
-    }
-    final ch = text.codeUnitAt(index);
-    return ch >= 0x30 && ch <= 0x39;
-  }
-
-  bool isSign(int index) => index < text.length && (text[index] == '+' || text[index] == '-');
-
   var pos = 0;
-  var sign = '';
-  if (isSign(pos)) {
-    sign = text[pos] == '-' ? '-' : '';
+  final sign = text.startsWith('-') ? '-' : '';
+  if (_isSignAt(text, pos)) {
     pos++;
   }
   final wholeStart = pos;
-  while (isDigit(pos)) {
-    pos++;
-  }
+  pos = _skipDigits(text, pos);
   final whole = text.substring(wholeStart, pos);
   var fraction = '';
   if (pos < text.length && text[pos] == '.') {
     pos++;
     final fractionStart = pos;
-    while (isDigit(pos)) {
-      pos++;
-    }
+    pos = _skipDigits(text, pos);
     fraction = text.substring(fractionStart, pos);
   }
   if (whole.isEmpty && fraction.isEmpty) {
     return null;
   }
-  var exponent = '';
-  if (pos < text.length && (text[pos] == 'e' || text[pos] == 'E')) {
-    pos++;
-    final exponentStart = pos;
-    if (isSign(pos)) {
-      pos++;
-    }
-    if (!isDigit(pos)) {
-      return null;
-    }
-    while (isDigit(pos)) {
-      pos++;
-    }
-    exponent = 'e${text.substring(exponentStart, pos)}';
-  }
-  if (pos != text.length) {
+  final end = _exponentEnd(text, pos);
+  if (end != text.length) {
     return null;
   }
+  final exponent = end > pos ? 'e${text.substring(pos + 1, end)}' : '';
   return '$sign${whole.isEmpty ? '0' : whole}.${fraction.isEmpty ? '0' : fraction}$exponent';
+}
+
+/// Whether the character at the index is a decimal digit.
+bool _isDigitAt(String text, int index) {
+  if (index >= text.length) {
+    return false;
+  }
+  final ch = text.codeUnitAt(index);
+  return ch >= 0x30 && ch <= 0x39;
+}
+
+/// Whether the character at the index is a plus or a minus sign.
+bool _isSignAt(String text, int index) =>
+    index < text.length && (text[index] == '+' || text[index] == '-');
+
+/// The index after the digits that start at [pos].
+int _skipDigits(String text, int pos) {
+  while (_isDigitAt(text, pos)) {
+    pos++;
+  }
+  return pos;
+}
+
+/// The index after the exponent that starts at [pos]: [pos] itself when there is none, -1 when
+/// it has no digits.
+int _exponentEnd(String text, int pos) {
+  if (pos >= text.length || (text[pos] != 'e' && text[pos] != 'E')) {
+    return pos;
+  }
+  var end = pos + 1;
+  if (_isSignAt(text, end)) {
+    end++;
+  }
+  return _isDigitAt(text, end) ? _skipDigits(text, end) : -1;
 }
 
 double _scaleByPowerOfTwo(double value, int power) {

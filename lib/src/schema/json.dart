@@ -115,6 +115,20 @@ bool _isDigitAt(String text, int index) {
   return c >= 0x30 && c <= 0x39;
 }
 
+/// The value of a hexadecimal digit, given by its code; -1 for anything else.
+int _hexDigitValue(int c) {
+  if (c >= 0x30 && c <= 0x39) {
+    return c - 0x30;
+  }
+  if (c >= 0x61 && c <= 0x66) {
+    return c - 0x61 + 10;
+  }
+  if (c >= 0x41 && c <= 0x46) {
+    return c - 0x41 + 10;
+  }
+  return -1;
+}
+
 /// The number written with digits alone (no sign, no spaces) in a part of a text, in base 10 or
 /// 16; null if it is not one.
 int? _tryNumber(String text, int start, int count, int numberBase) {
@@ -124,14 +138,8 @@ int? _tryNumber(String text, int start, int count, int numberBase) {
   var value = 0;
   for (var i = start; i < start + count; i++) {
     final c = text.codeUnitAt(i);
-    final digit = c >= 0x30 && c <= 0x39
-        ? c - 0x30
-        : c >= 0x61 && c <= 0x66
-            ? c - 0x61 + 10
-            : c >= 0x41 && c <= 0x46
-                ? c - 0x41 + 10
-                : 16;
-    if (digit >= numberBase) {
+    final digit = _hexDigitValue(c);
+    if (digit < 0 || digit >= numberBase) {
       return null;
     }
     value = value * numberBase + digit;
@@ -182,82 +190,102 @@ final class _JsonReader {
     final c = _json[_pos];
     switch (c) {
       case '{':
-        value.kind = _JsonKind.object;
-        _pos++;
-        _skipWhiteSpace();
-        if (_at('}')) {
-          _pos++;
-          return value;
-        }
-        final names = <String>{};
-        for (;;) {
-          _skipWhiteSpace();
-          if (!_at('"')) {
-            throw _jsonError('a member name expected', _pos);
-          }
-          final namePosition = _pos;
-          final name = _readString();
-          if (!names.add(name)) {
-            throw _jsonError('member "${_unquoted(name)}" is repeated', namePosition);
-          }
-          _skipWhiteSpace();
-          if (!_at(':')) {
-            throw _jsonError('":" expected', _pos);
-          }
-          _pos++;
-          value.members.add((name, _read(depth + 1)));
-          _skipWhiteSpace();
-          if (_at(',')) {
-            _pos++;
-            continue;
-          }
-          if (_at('}')) {
-            _pos++;
-            return value;
-          }
-          throw _jsonError('"," or "}" expected', _pos);
-        }
+        _readObject(value, depth);
       case '[':
-        value.kind = _JsonKind.array;
-        _pos++;
-        _skipWhiteSpace();
-        if (_at(']')) {
-          _pos++;
-          return value;
-        }
-        for (;;) {
-          value.items.add(_read(depth + 1));
-          _skipWhiteSpace();
-          if (_at(',')) {
-            _pos++;
-            continue;
-          }
-          if (_at(']')) {
-            _pos++;
-            return value;
-          }
-          throw _jsonError('"," or "]" expected', _pos);
-        }
+        _readArray(value, depth);
       case '"':
         value
           ..kind = _JsonKind.string
           ..text = _readString();
-        return value;
       default:
-        if (_word('true')) {
-          value.kind = _JsonKind.asn1True;
-        } else if (_word('false')) {
-          value.kind = _JsonKind.asn1False;
-        } else if (_word('null')) {
-          value.kind = _JsonKind.asn1Null;
-        } else if (c == '-' || _isDigitAt(_json, _pos)) {
-          value
-            ..kind = _JsonKind.number
-            ..text = _readNumber();
-        } else {
-          throw _jsonError('a value expected', _pos);
-        }
-        return value;
+        _readLiteral(value, c);
+    }
+    return value;
+  }
+
+  /// The members of an object, which starts here.
+  void _readObject(_JsonValue value, int depth) {
+    value.kind = _JsonKind.object;
+    _pos++;
+    _skipWhiteSpace();
+    if (_at('}')) {
+      _pos++;
+      return;
+    }
+    final names = <String>{};
+    for (;;) {
+      final name = _readMemberName(names);
+      value.members.add((name, _read(depth + 1)));
+      _skipWhiteSpace();
+      if (_at(',')) {
+        _pos++;
+        continue;
+      }
+      if (_at('}')) {
+        _pos++;
+        return;
+      }
+      throw _jsonError('"," or "}" expected', _pos);
+    }
+  }
+
+  /// The name of a member, not among those already read, and the ":" after it.
+  String _readMemberName(Set<String> names) {
+    _skipWhiteSpace();
+    if (!_at('"')) {
+      throw _jsonError('a member name expected', _pos);
+    }
+    final namePosition = _pos;
+    final name = _readString();
+    if (!names.add(name)) {
+      throw _jsonError('member "${_unquoted(name)}" is repeated', namePosition);
+    }
+    _skipWhiteSpace();
+    if (!_at(':')) {
+      throw _jsonError('":" expected', _pos);
+    }
+    _pos++;
+    return name;
+  }
+
+  /// The items of an array, which starts here.
+  void _readArray(_JsonValue value, int depth) {
+    value.kind = _JsonKind.array;
+    _pos++;
+    _skipWhiteSpace();
+    if (_at(']')) {
+      _pos++;
+      return;
+    }
+    for (;;) {
+      value.items.add(_read(depth + 1));
+      _skipWhiteSpace();
+      if (_at(',')) {
+        _pos++;
+        continue;
+      }
+      if (_at(']')) {
+        _pos++;
+        return;
+      }
+      throw _jsonError('"," or "]" expected', _pos);
+    }
+  }
+
+  /// true, false, null or a number, which starts here with the character [c].
+  void _readLiteral(_JsonValue value, String c) {
+    if (_word('true')) {
+      value.kind = _JsonKind.asn1True;
+    } else if (_word('false')) {
+      value.kind = _JsonKind.asn1False;
+    } else if (_word('null')) {
+      value.kind = _JsonKind.asn1Null;
+    } else if (c == '-' || _isDigitAt(_json, _pos)) {
+      value
+        ..kind = _JsonKind.number
+        ..text = _readNumber();
+    } else {
+      throw _jsonError('a value expected', _pos);
     }
   }
 
@@ -276,35 +304,42 @@ final class _JsonReader {
       _pos++;
     }
     final digits = _pos;
-    while (_isDigitAt(_json, _pos)) {
-      _pos++;
-    }
+    _skipDigits();
     if (_pos == digits || (_json[digits] == '0' && _pos - digits > 1)) {
       throw _jsonError('invalid number', start);
     }
     if (_at('.')) {
       final fraction = ++_pos;
-      while (_isDigitAt(_json, _pos)) {
-        _pos++;
-      }
+      _skipDigits();
       if (_pos == fraction) {
         throw _jsonError('invalid number', start);
       }
     }
-    if (_at('e') || _at('E')) {
-      _pos++;
-      if (_at('+') || _at('-')) {
-        _pos++;
-      }
-      final exponent = _pos;
-      while (_isDigitAt(_json, _pos)) {
-        _pos++;
-      }
-      if (_pos == exponent) {
-        throw _jsonError('invalid number', start);
-      }
-    }
+    _skipExponent(start);
     return _json.substring(start, _pos);
+  }
+
+  /// Goes past the digits that are here, if any.
+  void _skipDigits() {
+    while (_isDigitAt(_json, _pos)) {
+      _pos++;
+    }
+  }
+
+  /// The exponent of the number that starts at [start], if there is one here.
+  void _skipExponent(int start) {
+    if (!_at('e') && !_at('E')) {
+      return;
+    }
+    _pos++;
+    if (_at('+') || _at('-')) {
+      _pos++;
+    }
+    final exponent = _pos;
+    _skipDigits();
+    if (_pos == exponent) {
+      throw _jsonError('invalid number', start);
+    }
   }
 
   String _readString() {
@@ -325,37 +360,42 @@ final class _JsonReader {
         text.writeCharCode(c);
         continue;
       }
-      if (_pos >= _json.length) {
-        throw _jsonError('string not closed', start);
-      }
-      final escape = _json[_pos++];
-      switch (escape) {
-        case '"':
-          text.write('"');
-        case r'\':
-          text.write(r'\');
-        case '/':
-          text.write('/');
-        case 'b':
-          text.write('\b');
-        case 'f':
-          text.write('\f');
-        case 'n':
-          text.write('\n');
-        case 'r':
-          text.write('\r');
-        case 't':
-          text.write('\t');
-        case 'u':
-          final unit = _tryNumber(_json, _pos, 4, 16);
-          if (unit == null) {
-            throw _jsonError(r'invalid \u escape', _pos - 2);
-          }
-          text.writeCharCode(unit);
-          _pos += 4;
-        default:
-          throw _jsonError('invalid escape', _pos - 2);
-      }
+      _readEscape(text, start);
+    }
+  }
+
+  /// What follows a backslash in the string that starts at [start]: the character it stands for.
+  void _readEscape(StringBuffer text, int start) {
+    if (_pos >= _json.length) {
+      throw _jsonError('string not closed', start);
+    }
+    final escape = _json[_pos++];
+    switch (escape) {
+      case '"':
+        text.write('"');
+      case r'\':
+        text.write(r'\');
+      case '/':
+        text.write('/');
+      case 'b':
+        text.write('\b');
+      case 'f':
+        text.write('\f');
+      case 'n':
+        text.write('\n');
+      case 'r':
+        text.write('\r');
+      case 't':
+        text.write('\t');
+      case 'u':
+        final unit = _tryNumber(_json, _pos, 4, 16);
+        if (unit == null) {
+          throw _jsonError(r'invalid \u escape', _pos - 2);
+        }
+        text.writeCharCode(unit);
+        _pos += 4;
+      default:
+        throw _jsonError('invalid escape', _pos - 2);
     }
   }
 }
@@ -516,35 +556,13 @@ int? _fixedBitSize(Asn1Type? position) {
 void _writeJson(_JsonWriter w, Asn1Element e, Asn1Type position) {
   switch (e.kind) {
     case Asn1TypeKind.sequence || Asn1TypeKind.set:
-      w.open('{');
-      var first = true;
-      for (final field in e.fields) {
-        if (field.isDefault) {
-          continue;
-        }
-        w.next(first);
-        first = false;
-        w.name(field.name);
-        _writeJson(w, field, field.type);
-      }
-      w.close('}', first);
-      return;
+      _writeJsonFields(w, e);
     case Asn1TypeKind.sequenceOf || Asn1TypeKind.setOf:
-      w.open('[');
-      var first = true;
-      for (final item in e.items) {
-        w.next(first);
-        first = false;
-        _writeJson(w, item, item.type);
-      }
-      w.close(']', first);
-      return;
+      _writeJsonItems(w, e);
     case Asn1TypeKind.boolean:
       w.raw(e.boolean ? 'true' : 'false');
-      return;
     case Asn1TypeKind.integer:
       w.raw(_integerText(e));
-      return;
     case Asn1TypeKind.enumerated:
       // The name of the item; an item of a later version has none: its number.
       final named = e.namedValue;
@@ -553,49 +571,83 @@ void _writeJson(_JsonWriter w, Asn1Element e, Asn1Type position) {
       } else {
         w.raw(_integerText(e));
       }
-      return;
     case Asn1TypeKind.asn1Null:
       w.raw('null');
-      return;
     case Asn1TypeKind.real:
-      final real = e.real;
-      if (real.isNaN) {
-        w.string('NaN');
-      } else if (real == double.infinity) {
-        w.string('INF');
-      } else if (real == double.negativeInfinity) {
-        w.string('-INF');
-      } else if (real == 0 && real.isNegative) {
-        w.string('-0');
-      } else {
-        w.raw(_realText(real));
-      }
-      return;
+      _writeJsonReal(w, e.real);
     case Asn1TypeKind.bitString:
-      final bits = e.bits;
-      if (_fixedBitSize(position) == bits.length) {
-        w.string(_compactHex(bits.bytes));
-      } else {
-        w
-          ..open('{')
-          ..next(true)
-          ..name('value')
-          ..string(_compactHex(bits.bytes))
-          ..next(false)
-          ..name('length')
-          ..raw(bits.length.toString())
-          ..close('}', false);
-      }
-      return;
+      _writeJsonBits(w, e.bits, position);
     case Asn1TypeKind.objectIdentifier || Asn1TypeKind.relativeOid:
       w.string(e.objectIdentifier);
-      return;
     case Asn1TypeKind.characterString || Asn1TypeKind.time:
       w.string(e.text);
-      return;
     default:
-      break;
+      _writeJsonOther(w, e);
   }
+}
+
+/// A SEQUENCE or SET: an object with a member for each component that is there.
+void _writeJsonFields(_JsonWriter w, Asn1Element e) {
+  w.open('{');
+  var first = true;
+  for (final field in e.fields) {
+    if (field.isDefault) {
+      continue;
+    }
+    w.next(first);
+    first = false;
+    w.name(field.name);
+    _writeJson(w, field, field.type);
+  }
+  w.close('}', first);
+}
+
+/// A SEQUENCE OF or SET OF: an array.
+void _writeJsonItems(_JsonWriter w, Asn1Element e) {
+  w.open('[');
+  var first = true;
+  for (final item in e.items) {
+    w.next(first);
+    first = false;
+    _writeJson(w, item, item.type);
+  }
+  w.close(']', first);
+}
+
+/// A REAL: a number, or the string of a special value.
+void _writeJsonReal(_JsonWriter w, double real) {
+  if (real.isNaN) {
+    w.string('NaN');
+  } else if (real == double.infinity) {
+    w.string('INF');
+  } else if (real == double.negativeInfinity) {
+    w.string('-INF');
+  } else if (real == 0 && real.isNegative) {
+    w.string('-0');
+  } else {
+    w.raw(_realText(real));
+  }
+}
+
+/// A BIT STRING: its octets alone when a constraint fixes the size, with the length otherwise.
+void _writeJsonBits(_JsonWriter w, BitString bits, Asn1Type position) {
+  if (_fixedBitSize(position) == bits.length) {
+    w.string(_compactHex(bits.bytes));
+  } else {
+    w
+      ..open('{')
+      ..next(true)
+      ..name('value')
+      ..string(_compactHex(bits.bytes))
+      ..next(false)
+      ..name('length')
+      ..raw(bits.length.toString())
+      ..close('}', false);
+  }
+}
+
+/// A CHOICE, an OCTET STRING and a value whose type the schema doesn't say.
+void _writeJsonOther(_JsonWriter w, Asn1Element e) {
   final choice = e.choice;
   final chosen = e.chosen;
   final defined = e.definedValue;
@@ -683,6 +735,27 @@ bool _jsonIsString(Asn1Type type) => switch (type.resolve()?.kind) {
       _ => true,
     };
 
+/// The text of a JSON string; anything else is not what is [expected].
+String _jsonStringOf(_JsonValue json, String path, String expected) {
+  if (json.kind != _JsonKind.string) {
+    throw _jsonExpected(path, expected, json);
+  }
+  return json.text;
+}
+
+/// The type behind the references of a position, for a value read from JSON or XML; null if a
+/// reference has no target.
+Asn1Type? _textTypeBehind(Asn1Type position, String path) {
+  Asn1Type? t = position;
+  for (var guard = 0; t != null && t.kind == Asn1TypeKind.reference; guard++) {
+    if (guard > 1000) {
+      throw Asn1ParseException('$path: references loop.');
+    }
+    t = t.target;
+  }
+  return t;
+}
+
 bool _onlyDecimalDigits(String text) {
   if (text.isEmpty) {
     return false;
@@ -705,13 +778,7 @@ final class _JsonToValues {
 
   /// The value encode takes for the type, from its JSON form.
   Object? read(_JsonValue json, Asn1Type position, String path) {
-    Asn1Type? t = position;
-    for (var guard = 0; t != null && t.kind == Asn1TypeKind.reference; guard++) {
-      if (guard > 1000) {
-        throw Asn1ParseException('$path: references loop.');
-      }
-      t = t.target;
-    }
+    final t = _textTypeBehind(position, path);
     switch (t?.kind) {
       case Asn1TypeKind.sequence || Asn1TypeKind.set:
         return _fields(json, t!, path);
@@ -724,113 +791,133 @@ final class _JsonToValues {
             read(json.items[i], t!.elementType!, '$path[$i]')
         ];
       case Asn1TypeKind.choice:
-        if (json.kind != _JsonKind.object || json.members.length != 1) {
-          throw _jsonExpected(path, 'an object with one member, the alternative,', json);
-        }
-        final (name, value) = json.members[0];
-        final alternative = t!.components.find((c) => c.name == name);
-        if (alternative == null) {
-          throw Asn1ParseException('$path: ${forMessage(name)} is not an alternative of $t '
-              '(position ${value.position}).');
-        }
-        return Asn1Choice(
-            alternative.name, read(value, alternative.type, '$path.${alternative.name}'));
+        return _alternative(json, t!, path);
       case Asn1TypeKind.boolean:
-        if (json.kind == _JsonKind.asn1True) {
-          return true;
-        }
-        if (json.kind == _JsonKind.asn1False) {
-          return false;
-        }
-        throw _jsonExpected(path, 'true or false', json);
+        return _boolean(json, path);
       case Asn1TypeKind.integer:
         return _jsonInteger(json, path);
       case Asn1TypeKind.enumerated:
-        // The name of an item; a number for an item of a later version.
-        if (json.kind == _JsonKind.string) {
-          return json.text;
-        }
-        if (json.kind == _JsonKind.number) {
-          return _jsonInteger(json, path);
-        }
-        throw _jsonExpected(path, 'the name of an item', json);
+        return _enumerated(json, path);
       case Asn1TypeKind.asn1Null:
         if (json.kind != _JsonKind.asn1Null) {
           throw _jsonExpected(path, 'null', json);
         }
         return null;
       case Asn1TypeKind.real:
-        if (json.kind == _JsonKind.number) {
-          return double.parse(json.text);
-        }
-        if (json.kind == _JsonKind.string) {
-          switch (json.text) {
-            case 'INF':
-              return double.infinity;
-            case '-INF':
-              return double.negativeInfinity;
-            case 'NaN' || 'NAN':
-              return double.nan;
-            case '-0':
-              return -0.0;
-          }
-        }
-        throw _jsonExpected(path, 'a number, "INF", "-INF", "NaN" or "-0"', json);
+        return _real(json, path);
       case Asn1TypeKind.bitString:
-        if (json.kind == _JsonKind.string) {
-          // The size is fixed by a constraint; without one, every digit counts.
-          final bytes = _jsonBytes(json.text, path, json);
-          return _jsonBits(bytes, _fixedBitSize(position) ?? bytes.length * 8, path, json);
-        }
-        final value = json.kind == _JsonKind.object ? json.member('value') : null;
-        final length = json.kind == _JsonKind.object ? json.member('length') : null;
-        final bitLength = length != null &&
-                length.kind == _JsonKind.number &&
-                length.text.length <= 10 &&
-                _onlyDecimalDigits(length.text)
-            ? int.parse(length.text)
-            : null;
-        if (value == null ||
-            value.kind != _JsonKind.string ||
-            bitLength == null ||
-            bitLength > int32Max ||
-            json.members.length != 2) {
-          throw _jsonExpected(
-              path, 'hexadecimal digits, or an object with "value" and "length",', json);
-        }
-        return _jsonBits(_jsonBytes(value.text, path, value), bitLength, path, json);
+        return _bits(json, position, path);
       case Asn1TypeKind.octetString:
-        final inside = _containedLevels < _maxContainedDepth ? _plainContained(position) : null;
-        if (inside != null && (json.kind != _JsonKind.string || _jsonIsString(inside))) {
-          // OCTET STRING (CONTAINING Type): the value in it. A type can be the contents of itself:
-          // after the levels decoding reads, the value is the octets.
-          _containedLevels++;
-          try {
-            return tree.encode(
-                [_nodeFromText(inside, read(json, inside, path), path, 'JSON')], EncodingRules.der);
-          } finally {
-            _containedLevels--;
-          }
-        }
-        if (json.kind != _JsonKind.string) {
-          throw _jsonExpected(path, 'hexadecimal digits', json);
-        }
-        return _jsonBytes(json.text, path, json);
+        return _octets(json, position, path);
       case Asn1TypeKind.objectIdentifier ||
             Asn1TypeKind.relativeOid ||
             Asn1TypeKind.characterString ||
             Asn1TypeKind.time:
-        if (json.kind != _JsonKind.string) {
-          throw _jsonExpected(path, 'a string', json);
-        }
-        return json.text;
+        return _jsonStringOf(json, path, 'a string');
       default:
         // ANY, open types, types of modules not given: the BER encoding, as hexadecimal digits.
-        if (json.kind != _JsonKind.string) {
-          throw _jsonExpected(path, 'the hexadecimal digits of a BER encoding', json);
-        }
-        return _jsonBytes(json.text, path, json);
+        return _jsonBytes(
+            _jsonStringOf(json, path, 'the hexadecimal digits of a BER encoding'), path, json);
     }
+  }
+
+  /// A CHOICE: an object with one member, the alternative.
+  Asn1Choice _alternative(_JsonValue json, Asn1Type t, String path) {
+    if (json.kind != _JsonKind.object || json.members.length != 1) {
+      throw _jsonExpected(path, 'an object with one member, the alternative,', json);
+    }
+    final (name, value) = json.members[0];
+    final alternative = t.components.find((c) => c.name == name);
+    if (alternative == null) {
+      throw Asn1ParseException('$path: ${forMessage(name)} is not an alternative of $t '
+          '(position ${value.position}).');
+    }
+    return Asn1Choice(alternative.name, read(value, alternative.type, '$path.${alternative.name}'));
+  }
+
+  /// The value of a BOOLEAN: true or false.
+  bool _boolean(_JsonValue json, String path) {
+    if (json.kind == _JsonKind.asn1True) {
+      return true;
+    }
+    if (json.kind == _JsonKind.asn1False) {
+      return false;
+    }
+    throw _jsonExpected(path, 'true or false', json);
+  }
+
+  /// An ENUMERATED: the name of an item; a number for an item of a later version.
+  Object _enumerated(_JsonValue json, String path) {
+    if (json.kind == _JsonKind.string) {
+      return json.text;
+    }
+    if (json.kind == _JsonKind.number) {
+      return _jsonInteger(json, path);
+    }
+    throw _jsonExpected(path, 'the name of an item', json);
+  }
+
+  /// A REAL: a number, or the string of a special value.
+  double _real(_JsonValue json, String path) {
+    if (json.kind == _JsonKind.number) {
+      return double.parse(json.text);
+    }
+    if (json.kind == _JsonKind.string) {
+      switch (json.text) {
+        case 'INF':
+          return double.infinity;
+        case '-INF':
+          return double.negativeInfinity;
+        case 'NaN' || 'NAN':
+          return double.nan;
+        case '-0':
+          return -0.0;
+      }
+    }
+    throw _jsonExpected(path, 'a number, "INF", "-INF", "NaN" or "-0"', json);
+  }
+
+  /// A BIT STRING: hexadecimal digits, or an object with them and the number of bits.
+  BitString _bits(_JsonValue json, Asn1Type position, String path) {
+    if (json.kind == _JsonKind.string) {
+      // The size is fixed by a constraint; without one, every digit counts.
+      final bytes = _jsonBytes(json.text, path, json);
+      return _jsonBits(bytes, _fixedBitSize(position) ?? bytes.length * 8, path, json);
+    }
+    final value = json.kind == _JsonKind.object ? json.member('value') : null;
+    final length = json.kind == _JsonKind.object ? json.member('length') : null;
+    final bitLength = length != null &&
+            length.kind == _JsonKind.number &&
+            length.text.length <= 10 &&
+            _onlyDecimalDigits(length.text)
+        ? int.parse(length.text)
+        : null;
+    if (value == null ||
+        value.kind != _JsonKind.string ||
+        bitLength == null ||
+        bitLength > int32Max ||
+        json.members.length != 2) {
+      throw _jsonExpected(
+          path, 'hexadecimal digits, or an object with "value" and "length",', json);
+    }
+    return _jsonBits(_jsonBytes(value.text, path, value), bitLength, path, json);
+  }
+
+  /// An OCTET STRING: hexadecimal digits, or the value its contents constraint says.
+  Uint8List _octets(_JsonValue json, Asn1Type position, String path) {
+    final inside = _containedLevels < _maxContainedDepth ? _plainContained(position) : null;
+    if (inside != null && (json.kind != _JsonKind.string || _jsonIsString(inside))) {
+      // OCTET STRING (CONTAINING Type): the value in it. A type can be the contents of itself:
+      // after the levels decoding reads, the value is the octets.
+      _containedLevels++;
+      try {
+        return tree.encode(
+            [_nodeFromText(inside, read(json, inside, path), path, 'JSON')], EncodingRules.der);
+      } finally {
+        _containedLevels--;
+      }
+    }
+    return _jsonBytes(_jsonStringOf(json, path, 'hexadecimal digits'), path, json);
   }
 
   Map<String, Object?> _fields(_JsonValue json, Asn1Type t, String path) {
@@ -858,22 +945,28 @@ final class _JsonToValues {
       fields[component.name] = read(value, component.type, '$path.${component.name}');
     }
     for (final (component, member) in fromTable) {
-      final (:open, :shape) = _tableOfComponent(component.type);
-      final found = _typeFromTable(open!, (reference) => _identifyIn(_reading, reference)).type;
-      final memberPath = '$path.${component.name}';
-      if (shape == _TableShape.items && found != null && member.kind == _JsonKind.array) {
-        final elementType = component.type.resolve()!.elementType!;
-        fields[component.name] = [
-          for (var i = 0; i < member.items.length; i++)
-            _ofFound(member.items[i], found, elementType, '$memberPath[$i]', false)
-        ];
-      } else {
-        fields[component.name] = _ofFound(member, shape == _TableShape.items ? null : found,
-            component.type, memberPath, shape == _TableShape.contents);
-      }
+      fields[component.name] = _fromTable(component, member, path);
     }
     _reading.removeLast();
     return fields;
+  }
+
+  /// The value of a component whose type is said by another component, read after the others.
+  Object? _fromTable(Asn1Component component, _JsonValue member, String path) {
+    final (:open, :shape) = _tableOfComponent(component.type);
+    final found = _typeFromTable(open!, (reference) => _identifyIn(_reading, reference)).type;
+    final memberPath = '$path.${component.name}';
+    if (shape != _TableShape.items) {
+      return _ofFound(member, found, component.type, memberPath, shape == _TableShape.contents);
+    }
+    if (found == null || member.kind != _JsonKind.array) {
+      return _ofFound(member, null, component.type, memberPath, false);
+    }
+    final elementType = component.type.resolve()!.elementType!;
+    return [
+      for (var i = 0; i < member.items.length; i++)
+        _ofFound(member.items[i], found, elementType, '$memberPath[$i]', false)
+    ];
   }
 
   /// A value whose type was found in an object set: read with that type. Without one, or for a

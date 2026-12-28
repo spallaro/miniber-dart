@@ -115,172 +115,240 @@ final class _Token {
 
 const List<String> _multiCharSymbols = ['::=', '...', '..', '[[', ']]'];
 
-List<_Token> _tokenize(String text) {
-  final tokens = <_Token>[];
-  var pos = 0, line = 1, lineStart = 0, lastTokenLine = 0;
-  void newLine(int at) {
-    line++;
-    lineStart = at + 1;
+List<_Token> _tokenize(String text) => _ModuleLexer(text).run();
+
+/// Reads the tokens of a text, keeping the position and the line it is at.
+final class _ModuleLexer {
+  _ModuleLexer(this._text);
+
+  final String _text;
+  final _tokens = <_Token>[];
+  var _pos = 0, _line = 1, _lineStart = 0, _lastTokenLine = 0;
+
+  // Where the token being read starts, and whether it is the first of its line.
+  var _tokenLine = 0, _tokenColumn = 0;
+  var _tokenFirst = false;
+
+  /// All the tokens of the text, with the end of the text as the last one.
+  List<_Token> run() {
+    final text = _text;
+    while (_pos < text.length) {
+      final c = text[_pos];
+      if (_skipBlank(c)) {
+        continue;
+      }
+      _tokenLine = _line;
+      _tokenColumn = _pos - _lineStart + 1;
+      _tokenFirst = _tokenLine != _lastTokenLine;
+      _lastTokenLine = _tokenLine;
+      _readToken(c);
+    }
+    _tokens.add(_Token(_TokenKind.endOfText, '', _line, _pos - _lineStart + 1, true));
+    return _tokens;
   }
 
-  Asn1SchemaException error(String message, int errorLine, int errorColumn) =>
+  /// Notes that a line ends at the given position.
+  void _newLine(int at) {
+    _line++;
+    _lineStart = at + 1;
+  }
+
+  /// An error at the given place of the text.
+  Asn1SchemaException _error(String message, int errorLine, int errorColumn) =>
       Asn1SchemaException(message, null, errorLine, errorColumn);
 
-  while (pos < text.length) {
-    final c = text[pos];
-    // White space.
+  /// An error at the start of the token being read.
+  Asn1SchemaException _tokenError(String message) => _error(message, _tokenLine, _tokenColumn);
+
+  /// Adds the token being read.
+  void _add(_TokenKind kind, String value) {
+    _tokens.add(_Token(kind, value, _tokenLine, _tokenColumn, _tokenFirst));
+  }
+
+  /// Skips white space or a comment starting here; false if a token starts here.
+  bool _skipBlank(String c) {
     if (c == '\n') {
-      newLine(pos);
-      pos++;
-      continue;
+      _newLine(_pos);
+      _pos++;
+      return true;
     }
     if (_isWhiteSpace(c)) {
-      pos++;
-      continue;
+      _pos++;
+      return true;
     }
     // Comments: "--" up to the next "--" or the end of the line (12.6.3), "/* */" nested (12.6.4).
-    if (c == '-' && _charAt(text, pos + 1) == '-') {
-      pos += 2;
-      while (pos < text.length && text[pos] != '\n') {
-        if (text[pos] == '-' && _charAt(text, pos + 1) == '-') {
-          pos += 2;
-          break;
-        }
-        pos++;
-      }
-      continue;
+    if (c == '-' && _charAt(_text, _pos + 1) == '-') {
+      _skipLineComment();
+      return true;
     }
-    if (c == '/' && _charAt(text, pos + 1) == '*') {
-      var depth = 0;
-      final startLine = line, startColumn = pos - lineStart + 1;
-      do {
-        if (pos + 1 >= text.length) {
-          throw error('Comment not closed.', startLine, startColumn);
-        }
-        if (text[pos] == '/' && text[pos + 1] == '*') {
-          depth++;
-          pos += 2;
-        } else if (text[pos] == '*' && text[pos + 1] == '/') {
-          depth--;
-          pos += 2;
-        } else {
-          if (text[pos] == '\n') {
-            newLine(pos);
-          }
-          pos++;
-        }
-      } while (depth > 0);
-      continue;
+    if (c == '/' && _charAt(_text, _pos + 1) == '*') {
+      _skipBlockComment();
+      return true;
     }
-    final tokenLine = line, tokenColumn = pos - lineStart + 1;
-    final first = tokenLine != lastTokenLine;
-    lastTokenLine = tokenLine;
-    void add(_TokenKind kind, String value) {
-      tokens.add(_Token(kind, value, tokenLine, tokenColumn, first));
-    }
+    return false;
+  }
 
-    // Identifiers and references: letter, then letters, digits and single hyphens, not ending
-    // with a hyphen.
-    if (_isLetter(c)) {
-      final start = pos++;
-      while (pos < text.length) {
-        final d = text[pos];
-        if (_isLetterOrDigit(d)) {
-          pos++;
-        } else if (d == '-' &&
-            pos + 1 < text.length &&
-            text[pos + 1] != '-' &&
-            _isLetterOrDigit(text[pos + 1])) {
-          pos++;
-        } else {
-          break;
-        }
+  /// Skips a "--" comment, up to the next "--" or the end of the line.
+  void _skipLineComment() {
+    final text = _text;
+    _pos += 2;
+    while (_pos < text.length && text[_pos] != '\n') {
+      if (text[_pos] == '-' && _charAt(text, _pos + 1) == '-') {
+        _pos += 2;
+        break;
       }
-      add(_TokenKind.identifier, text.substring(start, pos));
-      continue;
+      _pos++;
     }
-    if (_isDigit(c)) {
-      final start = pos;
-      while (pos < text.length && _isDigit(text[pos])) {
-        pos++;
+  }
+
+  /// Skips a "/* */" comment, with the comments nested in it.
+  void _skipBlockComment() {
+    final text = _text;
+    var depth = 0;
+    final startLine = _line, startColumn = _pos - _lineStart + 1;
+    do {
+      if (_pos + 1 >= text.length) {
+        throw _error('Comment not closed.', startLine, startColumn);
       }
-      if (pos - start > _maxNumberDigits) {
-        // Reading a number takes a time that grows with the square of its digits.
-        throw error('A number of more than $_maxNumberDigits digits is not supported.', tokenLine,
-            tokenColumn);
-      }
-      add(_TokenKind.number, text.substring(start, pos));
-      continue;
-    }
-    // "...", with "" for a quote; may span lines (12.14).
-    if (c == '"') {
-      pos++;
-      final value = StringBuffer();
-      for (;;) {
-        if (pos >= text.length) {
-          throw error('String not closed.', tokenLine, tokenColumn);
-        }
-        if (text[pos] == '"') {
-          if (_charAt(text, pos + 1) == '"') {
-            value.write('"');
-            pos += 2;
-            continue;
-          }
-          pos++;
-          break;
-        }
-        if (text[pos] == '\n') {
-          newLine(pos);
-        }
-        value.write(text[pos++]);
-      }
-      add(_TokenKind.cString, value.toString());
-      continue;
-    }
-    // 'bits'B and 'hex'H (12.10, 12.12), white space allowed inside.
-    if (c == "'") {
-      pos++;
-      final buffer = StringBuffer();
-      while (pos < text.length && text[pos] != "'") {
-        if (text[pos] == '\n') {
-          newLine(pos);
-        }
-        if (!_isWhiteSpace(text[pos])) {
-          buffer.write(text[pos]);
-        }
-        pos++;
-      }
-      if (pos + 1 >= text.length) {
-        throw error('Binary or hexadecimal string not closed.', tokenLine, tokenColumn);
-      }
-      pos++;
-      final suffix = text[pos++];
-      final digits = buffer.toString();
-      if (suffix == 'B' && digits.codeUnits.every((d) => d == 0x30 || d == 0x31)) {
-        add(_TokenKind.bString, digits);
-      } else if (suffix == 'H' && digits.codeUnits.every(_isHexDigit)) {
-        add(_TokenKind.hString, digits.toUpperCase());
+      if (text[_pos] == '/' && text[_pos + 1] == '*') {
+        depth++;
+        _pos += 2;
+      } else if (text[_pos] == '*' && text[_pos + 1] == '/') {
+        depth--;
+        _pos += 2;
       } else {
-        throw error('Invalid binary or hexadecimal string.', tokenLine, tokenColumn);
+        if (text[_pos] == '\n') {
+          _newLine(_pos);
+        }
+        _pos++;
       }
-      continue;
+    } while (depth > 0);
+  }
+
+  /// Reads the token that starts with the given character.
+  void _readToken(String c) {
+    if (_isLetter(c)) {
+      _readIdentifier();
+    } else if (_isDigit(c)) {
+      _readNumber();
+    } else if (c == '"') {
+      _readCharacterString();
+    } else if (c == "'") {
+      _readBitsOrHex();
+    } else {
+      _readSymbol(c);
     }
+  }
+
+  /// Identifiers and references: letter, then letters, digits and single hyphens, not ending
+  /// with a hyphen.
+  void _readIdentifier() {
+    final text = _text;
+    final start = _pos++;
+    while (_pos < text.length) {
+      final d = text[_pos];
+      if (_isLetterOrDigit(d)) {
+        _pos++;
+      } else if (d == '-' &&
+          _pos + 1 < text.length &&
+          text[_pos + 1] != '-' &&
+          _isLetterOrDigit(text[_pos + 1])) {
+        _pos++;
+      } else {
+        break;
+      }
+    }
+    _add(_TokenKind.identifier, text.substring(start, _pos));
+  }
+
+  /// A number: digits alone.
+  void _readNumber() {
+    final text = _text;
+    final start = _pos;
+    while (_pos < text.length && _isDigit(text[_pos])) {
+      _pos++;
+    }
+    if (_pos - start > _maxNumberDigits) {
+      // Reading a number takes a time that grows with the square of its digits.
+      throw _tokenError('A number of more than $_maxNumberDigits digits is not supported.');
+    }
+    _add(_TokenKind.number, text.substring(start, _pos));
+  }
+
+  /// "...", with "" for a quote; may span lines (12.14).
+  void _readCharacterString() {
+    final text = _text;
+    _pos++;
+    final value = StringBuffer();
+    for (;;) {
+      if (_pos >= text.length) {
+        throw _tokenError('String not closed.');
+      }
+      if (text[_pos] == '"') {
+        if (_charAt(text, _pos + 1) == '"') {
+          value.write('"');
+          _pos += 2;
+          continue;
+        }
+        _pos++;
+        break;
+      }
+      if (text[_pos] == '\n') {
+        _newLine(_pos);
+      }
+      value.write(text[_pos++]);
+    }
+    _add(_TokenKind.cString, value.toString());
+  }
+
+  /// 'bits'B and 'hex'H (12.10, 12.12), white space allowed inside.
+  void _readBitsOrHex() {
+    final text = _text;
+    _pos++;
+    final buffer = StringBuffer();
+    while (_pos < text.length && text[_pos] != "'") {
+      if (text[_pos] == '\n') {
+        _newLine(_pos);
+      }
+      if (!_isWhiteSpace(text[_pos])) {
+        buffer.write(text[_pos]);
+      }
+      _pos++;
+    }
+    if (_pos + 1 >= text.length) {
+      throw _tokenError('Binary or hexadecimal string not closed.');
+    }
+    _pos++;
+    final suffix = text[_pos++];
+    final digits = buffer.toString();
+    if (suffix == 'B' && digits.codeUnits.every(_isBinaryDigit)) {
+      _add(_TokenKind.bString, digits);
+    } else if (suffix == 'H' && digits.codeUnits.every(_isHexDigit)) {
+      _add(_TokenKind.hString, digits.toUpperCase());
+    } else {
+      throw _tokenError('Invalid binary or hexadecimal string.');
+    }
+  }
+
+  /// A symbol: one of those of more characters, or a single character.
+  void _readSymbol(String c) {
     String? symbol;
     for (final s in _multiCharSymbols) {
-      if (text.startsWith(s, pos)) {
+      if (_text.startsWith(s, _pos)) {
         symbol = s;
         break;
       }
     }
     if (symbol == null) {
       if (!'{}()[],;.|^<>@!:-*&=/'.contains(c)) {
-        throw error("Unexpected character '$c'.", tokenLine, tokenColumn);
+        throw _tokenError("Unexpected character '$c'.");
       }
       symbol = c;
     }
-    pos += symbol.length;
-    add(_TokenKind.symbol, symbol);
+    _pos += symbol.length;
+    _add(_TokenKind.symbol, symbol);
   }
-  tokens.add(_Token(_TokenKind.endOfText, '', line, pos - lineStart + 1, true));
-  return tokens;
+
+  /// True for the code of "0" or "1".
+  static bool _isBinaryDigit(int c) => c == 0x30 || c == 0x31;
 }

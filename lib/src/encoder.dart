@@ -145,6 +145,12 @@ void _writeCanonicalString(Node node, EncodingRules rules, ByteWriter output) {
     output.pushBytes(data);
     return;
   }
+  _writeCerSegments(node, rules, data, bitString, unusedBits, output);
+}
+
+/// Writes a string in the segments of CER (9.2): constructed, with an indefinite length.
+void _writeCerSegments(Node node, EncodingRules rules, Uint8List data, bool bitString,
+    int unusedBits, ByteWriter output) {
   // CER 9.2: constructed, indefinite length, segments of 1000 contents octets (for BIT STRING,
   // 999 data octets plus the unused bits octet). Segments are BIT STRINGs for a BIT STRING and
   // OCTET STRINGs for everything else, also under an implicit tag: character strings are

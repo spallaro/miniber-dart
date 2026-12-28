@@ -130,28 +130,43 @@ _Shape _shapeOf(Asn1Type? position, bool allInt) {
     // position in.
     if (!rangeSeen && t._hasValueRange) {
       rangeSeen = true;
-      final minimum = t._rangeMinimum;
-      final maximum = t._rangeMaximum;
-      fits =
-          minimum != null && maximum != null && minimum >= _minExactInt && maximum <= _maxExactInt;
+      fits = _hasExactIntRange(t);
     }
-    final tag = t.tag;
-    if (tag != null &&
-        tag.tagClass == Classes.universal &&
-        t.tagMode == Asn1TagMode.implicit &&
-        _isStringUniversal(tag.number)) {
-      implicitString = UniversalTypes.values.firstWhere((u) => u.number == tag.number);
-    }
+    implicitString = _implicitStringOf(t) ?? implicitString;
     if (t.kind != Asn1TypeKind.reference) {
-      break;
+      return _shapeOfDefinition(t, fits || allInt, implicitString);
     }
     t = t.target;
   }
+}
+
+/// True if the value range of a type says that its values are exact as an int on every platform.
+bool _hasExactIntRange(Asn1Type t) {
+  final minimum = t._rangeMinimum;
+  final maximum = t._rangeMaximum;
+  return minimum != null && maximum != null && minimum >= _minExactInt && maximum <= _maxExactInt;
+}
+
+/// The string type whose tag a type takes with an implicit tag, or null.
+UniversalTypes? _implicitStringOf(Asn1Type t) {
+  final tag = t.tag;
+  if (tag != null &&
+      tag.tagClass == Classes.universal &&
+      t.tagMode == Asn1TagMode.implicit &&
+      _isStringUniversal(tag.number)) {
+    return UniversalTypes.values.firstWhere((u) => u.number == tag.number);
+  }
+  return null;
+}
+
+/// The shape of the values of a type that is not a reference: [asInt] says an INTEGER is an int,
+/// [implicitString] is the string type an OCTET STRING is tagged as.
+_Shape _shapeOfDefinition(Asn1Type t, bool asInt, UniversalTypes? implicitString) {
   switch (t.kind) {
     case Asn1TypeKind.boolean:
       return const _Shape(_ShapeKind.boolean);
     case Asn1TypeKind.integer:
-      return _Shape(fits || allInt ? _ShapeKind.integer : _ShapeKind.bigInt, t);
+      return _Shape(asInt ? _ShapeKind.integer : _ShapeKind.bigInt, t);
     case Asn1TypeKind.asn1Null:
       return const _Shape(_ShapeKind.asn1Null);
     case Asn1TypeKind.real:
@@ -190,9 +205,8 @@ String _dartName(String name) {
   final text = StringBuffer();
   var upper = true;
   for (final c in name.codeUnits) {
-    final letter = c >= 0x41 && c <= 0x5a || c >= 0x61 && c <= 0x7a;
-    if (letter || c >= 0x30 && c <= 0x39 || c == 0x5f) {
-      text.writeCharCode(upper && c >= 0x61 && c <= 0x7a ? c - 0x20 : c);
+    if (_isNameUnit(c)) {
+      text.writeCharCode(upper && _isSmallLetterUnit(c) ? c - 0x20 : c);
       upper = false;
     } else {
       upper = true; // "-" and anything else start a new word
@@ -203,8 +217,18 @@ String _dartName(String name) {
     return 'Unnamed';
   }
   final first = result.codeUnitAt(0);
-  return first >= 0x30 && first <= 0x39 || first == 0x5f ? 'X$result' : result;
+  return _isDigitUnit(first) || first == 0x5f ? 'X$result' : result;
 }
+
+/// True for the code of a small letter, a to z.
+bool _isSmallLetterUnit(int c) => c >= 0x61 && c <= 0x7a;
+
+/// True for the code of a digit, 0 to 9.
+bool _isDigitUnit(int c) => c >= 0x30 && c <= 0x39;
+
+/// True for what a name of Dart is made of: a letter, a digit or "_".
+bool _isNameUnit(int c) =>
+    c >= 0x41 && c <= 0x5a || _isSmallLetterUnit(c) || _isDigitUnit(c) || c == 0x5f;
 
 /// The same, with a small letter: the name of a field, of a constant, of an item.
 String _lowerName(String name) {
@@ -291,50 +315,41 @@ String _uniqueName(String name, Set<String> used) {
   var skipped = 0;
   final used = {..._memberNames};
   var unnamedSeen = false;
-  if (t.kind == Asn1TypeKind.choice) {
-    for (final c in t.components) {
-      // 1988 syntax: an alternative without a name. One per type can be told apart (its name is
-      // ""): it takes the name of its type.
-      var baseName = c.name;
-      if (c.name.isEmpty) {
-        if (unnamedSeen) {
-          skipped++;
-          continue;
-        }
-        unnamedSeen = true;
-        baseName = c.type.referenceName ?? 'value';
-      }
-      members.add(_Member(c.name, _uniqueName(_lowerName(baseName), used), c.type));
-    }
-    return (members: members, skipped: skipped);
-  }
+  final isChoice = t.kind == Asn1TypeKind.choice;
   for (final c in t.components) {
-    // 1988 syntax: a component without a name. One per type can be told apart (its name is ""):
-    // it takes the name of its type.
-    var baseName = c.name;
-    if (c.name.isEmpty) {
-      if (unnamedSeen) {
-        skipped++;
-        continue;
-      }
-      unnamedSeen = true;
-      baseName = c.type.referenceName ?? 'value';
+    // 1988 syntax: a component or an alternative without a name. One per type can be told apart
+    // (its name is ""): it takes the name of its type.
+    if (c.name.isEmpty && unnamedSeen) {
+      skipped++;
+      continue;
     }
-    final m = _Member(c.name, _uniqueName(_lowerName(baseName), used), c.type)
-      ..optional = c.canBeAbsent
-      ..defaultValue = c.defaultValue;
-    if (c.name.isNotEmpty) {
-      final (kind, type) = _decodedOf(c.type);
-      m
-        ..decodedKind = kind
-        ..decodedType = type;
-      if (kind != _DecodedKind.none) {
-        m.decodedKey = _uniqueName('${m.key}Decoded', used);
-      }
+    unnamedSeen = unnamedSeen || c.name.isEmpty;
+    final baseName = c.name.isEmpty ? c.type.referenceName ?? 'value' : c.name;
+    final m = _Member(c.name, _uniqueName(_lowerName(baseName), used), c.type);
+    if (!isChoice) {
+      _describeComponent(m, c, used);
     }
     members.add(m);
   }
   return (members: members, skipped: skipped);
+}
+
+/// What a component of a SEQUENCE or SET has more than an alternative: it can be absent, and
+/// can have one more field for its value decoded.
+void _describeComponent(_Member m, Asn1Component c, Set<String> used) {
+  m
+    ..optional = c.canBeAbsent
+    ..defaultValue = c.defaultValue;
+  if (c.name.isEmpty) {
+    return;
+  }
+  final (kind, type) = _decodedOf(c.type);
+  m
+    ..decodedKind = kind
+    ..decodedType = type;
+  if (kind != _DecodedKind.none) {
+    m.decodedKey = _uniqueName('${m.key}Decoded', used);
+  }
 }
 
 /// A component whose value has a type found when decoding gets one more field, with the value
@@ -366,6 +381,15 @@ String _uniqueName(String name, Set<String> used) {
     return (_DecodedKind.typed, contained);
   }
   return (_DecodedKind.none, null);
+}
+
+/// The class of a SEQUENCE or SET, written a component at a time.
+final class _StructParts {
+  final StringBuffer fields = StringBuffer();
+  final List<String> parameters = [];
+  final List<String> initializers = [];
+  final StringBuffer arguments = StringBuffer();
+  final StringBuffer values = StringBuffer();
 }
 
 final class _Entry {
@@ -497,24 +521,29 @@ const _v = r'$v';
 void _checkListsOfThemselves(Asn1Schema schema) {
   for (final module in schema.modules) {
     for (final type in module.types.values) {
-      final seen = Set<Asn1Type>.identity();
-      Asn1Type? t = type;
-      for (var guard = 0; t != null && guard < 100000; guard++) {
-        if (t.kind == Asn1TypeKind.reference) {
-          t = t.target;
-        } else if (t.kind == Asn1TypeKind.sequenceOf || t.kind == Asn1TypeKind.setOf) {
-          if (!seen.add(t)) {
-            throw Asn1SchemaException(
-                '${type.name ?? 'A type'} is a list of itself: no Dart type can be written for it.',
-                type.module.name,
-                type.line,
-                type.column);
-          }
-          t = t.elementType;
-        } else {
-          break;
-        }
+      _checkListOfItself(type);
+    }
+  }
+}
+
+/// [_checkListsOfThemselves] for one type.
+void _checkListOfItself(Asn1Type type) {
+  final seen = Set<Asn1Type>.identity();
+  Asn1Type? t = type;
+  for (var guard = 0; t != null && guard < 100000; guard++) {
+    if (t.kind == Asn1TypeKind.reference) {
+      t = t.target;
+    } else if (_isOfKind(t.kind)) {
+      if (!seen.add(t)) {
+        throw Asn1SchemaException(
+            '${type.name ?? 'A type'} is a list of itself: no Dart type can be written for it.',
+            type.module.name,
+            type.line,
+            type.column);
       }
+      t = t.elementType;
+    } else {
+      return;
     }
   }
 }
@@ -571,27 +600,12 @@ final class _Generator {
     final seen = <String, int>{};
     for (final module in modules) {
       for (final key in module.types.keys) {
-        seen.update(_dartName(key), (n) => n + 1, ifAbsent: () => 1);
+        seen.update(_dartName(key), _oneMore, ifAbsent: _one);
       }
     }
     for (final module in modules) {
       for (final MapEntry(:key, value: t) in module.types.entries) {
-        var name = _dartName(key);
-        if (seen[name]! > 1 || _libraryNames.contains(name)) {
-          // The same name in several modules, or a name of Dart: with the name of its module.
-          name = '${_dartName(module.name)}$name';
-        }
-        final entry = _Entry(take(name));
-        entries[t] = entry;
-        // A type that is a parameterized type with its parameters (Certificate ::=
-        // SIGNED{TBSCertificate}) gives its name to that use.
-        final target = t.target;
-        if (t.kind == Asn1TypeKind.reference &&
-            target != null &&
-            target.name != null &&
-            target.kind != Asn1TypeKind.reference) {
-          entries.putIfAbsent(target, () => entry);
-        }
+        _nameType(module, key, t, seen);
       }
     }
     final valueNames = <Asn1ValueAssignment, String>{};
@@ -609,6 +623,32 @@ final class _Generator {
     return GeneratedCode._(
         [GeneratedFile._(options.library, holder(texts, parts)), ...parts], warnings);
   }
+
+  /// Takes the name of the class of a type of a module; [seen] counts the types by name.
+  void _nameType(Asn1Module module, String key, Asn1Type t, Map<String, int> seen) {
+    var name = _dartName(key);
+    if (seen[name]! > 1 || _libraryNames.contains(name)) {
+      // The same name in several modules, or a name of Dart: with the name of its module.
+      name = '${_dartName(module.name)}$name';
+    }
+    final entry = _Entry(take(name));
+    entries[t] = entry;
+    // A type that is a parameterized type with its parameters (Certificate ::=
+    // SIGNED{TBSCertificate}) gives its name to that use.
+    final target = t.target;
+    if (t.kind == Asn1TypeKind.reference &&
+        target != null &&
+        target.name != null &&
+        target.kind != Asn1TypeKind.reference) {
+      entries.putIfAbsent(target, () => entry);
+    }
+  }
+
+  /// The count of a name used again.
+  static int _oneMore(int count) => count + 1;
+
+  /// The count of a name used for the first time.
+  static int _one() => 1;
 
   static String uniqueFile(String name, Set<String> used) {
     var candidate = name;
@@ -927,91 +967,18 @@ final class _Generator {
       warnings.add('$declaring: only one component without a name per type is supported: '
           'the others are not generated.');
     }
-    final fields = StringBuffer();
-    final parameters = <String>[];
-    final initializers = <String>[];
-    final arguments = StringBuffer();
-    final values = StringBuffer();
+    final parts = _StructParts();
     for (final m in members) {
-      final context = '$name${_dartName(m.key)}';
-      final s = shape(m.type);
-      final field = '$_e.field(${_quoted(m.name)})';
-      final asn1Name = _quoted(m.name);
-      if (s.kind == _ShapeKind.asn1Null) {
-        if (!m.optional) {
-          // A NULL that is always there says nothing: no field.
-          values.write('    \$m[$asn1Name] = null;\n');
-          continue;
-        }
-        fields
-          ..write(_docComment('True if the NULL is there.', '  '))
-          ..write('  bool ${m.key};\n\n');
-        parameters.add('this.${m.key} = false');
-        arguments.write('      ${m.key}: Asn1Codec.present($_e, $asn1Name) != null,\n');
-        values.write('    if (this.${m.key}) \$m[$asn1Name] = null;\n');
+      if (shape(m.type).kind == _ShapeKind.asn1Null) {
+        _structNull(parts, m);
         continue;
       }
-      final dartType = text(m.type, context);
-      final literal = defaultLiteral(m, context);
-      if (m.name.isEmpty) {
-        fields.write(_docComment('The component without a name.', '  '));
+      _structComponent(parts, m, '$name${_dartName(m.key)}');
+      if (m.decodedKind != _DecodedKind.none) {
+        _structDecoded(parts, m, name);
       }
-      if (!m.optional) {
-        fields.write('  $dartType ${m.key};\n\n');
-        parameters.add('required this.${m.key}');
-        arguments.write('      ${m.key}: ${from(m.type, '$field!', context)},\n');
-        values.write('    \$m[$asn1Name] = ${to(m.type, 'this.${m.key}', context)};\n');
-      } else if (literal != null) {
-        fields
-          ..write(_docComment('DEFAULT ${m.defaultValue}.', '  '))
-          ..write('  $dartType ${m.key};\n\n');
-        parameters.add('this.${m.key} = $literal');
-        arguments.write('      ${m.key}: switch ($field) { final \$f? => '
-            '${from(m.type, r'$f', context)}, _ => $literal },\n');
-        values.write('    \$m[$asn1Name] = ${to(m.type, 'this.${m.key}', context)};\n');
-      } else {
-        if (m.defaultValue != null) {
-          fields.write(_docComment(
-              'DEFAULT ${m.defaultValue}: null stands for it, in a value to encode.', '  '));
-        }
-        fields.write('  $dartType? ${m.key};\n\n');
-        parameters.add('this.${m.key}');
-        // A DEFAULT that is absent is given with its value.
-        final read = m.defaultValue != null ? field : 'Asn1Codec.present($_e, $asn1Name)';
-        arguments.write('      ${m.key}: switch ($read) { '
-            'final \$f? => ${from(m.type, r'$f', context)}, _ => null },\n');
-        values.write('    if (this.${m.key} case final \$f?) '
-            '\$m[$asn1Name] = ${to(m.type, r'$f', context)};\n');
-      }
-      if (m.decodedKind == _DecodedKind.none) {
-        continue;
-      }
-      var decoded = 'Asn1Element';
-      var what = 'with the type the object set of the schema gives for it';
-      var read = '$field?.definedValue';
-      switch (m.decodedKind) {
-        case _DecodedKind.list:
-          decoded = 'List<Asn1Element?>';
-          read = 'switch (Asn1Codec.present($_e, $asn1Name)) { '
-              'final \$f? => Asn1Codec.decodedItems(\$f), _ => null }';
-        case _DecodedKind.typed:
-          final decodedContext = '$name${_dartName(m.decodedKey)}';
-          decoded = text(m.decodedType, decodedContext);
-          what = 'with the type the schema says it contains';
-          read = 'switch ($field?.definedValue) { final \$f? => '
-              '${from(m.decodedType, r'$f', decodedContext)}, _ => null }';
-        default:
-          break;
-      }
-      fields
-        ..write(_docComment(
-            'The value in [${m.key}] as it was when this value was decoded, $what. Null if '
-                'there is none, or if the value was not decoded. It is not used to encode.',
-            '  '))
-        ..write('  $decoded? ${m.decodedKey};\n\n');
-      parameters.add('this.${m.decodedKey}');
-      arguments.write('      ${m.decodedKey}: $read,\n');
     }
+    final _StructParts(:fields, :parameters, :initializers, :arguments, :values) = parts;
     if (type.isExtensible) {
       fields
         ..write(_docComment('Components of later versions of the type, kept as they are.', '  '))
@@ -1042,6 +1009,92 @@ final class _Generator {
     }
     code.write('}\n\n');
     return code.toString();
+  }
+
+  /// A NULL component of a SEQUENCE or SET: no field, or a bool that says it is there.
+  void _structNull(_StructParts parts, _Member m) {
+    final asn1Name = _quoted(m.name);
+    if (!m.optional) {
+      // A NULL that is always there says nothing: no field.
+      parts.values.write('    \$m[$asn1Name] = null;\n');
+      return;
+    }
+    parts.fields
+      ..write(_docComment('True if the NULL is there.', '  '))
+      ..write('  bool ${m.key};\n\n');
+    parts.parameters.add('this.${m.key} = false');
+    parts.arguments.write('      ${m.key}: Asn1Codec.present($_e, $asn1Name) != null,\n');
+    parts.values.write('    if (this.${m.key}) \$m[$asn1Name] = null;\n');
+  }
+
+  /// A component of a SEQUENCE or SET: its field, and how it is read and written.
+  void _structComponent(_StructParts parts, _Member m, String context) {
+    final _StructParts(:fields, :parameters, :arguments, :values) = parts;
+    final field = '$_e.field(${_quoted(m.name)})';
+    final asn1Name = _quoted(m.name);
+    final dartType = text(m.type, context);
+    final literal = defaultLiteral(m, context);
+    if (m.name.isEmpty) {
+      fields.write(_docComment('The component without a name.', '  '));
+    }
+    if (!m.optional) {
+      fields.write('  $dartType ${m.key};\n\n');
+      parameters.add('required this.${m.key}');
+      arguments.write('      ${m.key}: ${from(m.type, '$field!', context)},\n');
+      values.write('    \$m[$asn1Name] = ${to(m.type, 'this.${m.key}', context)};\n');
+    } else if (literal != null) {
+      fields
+        ..write(_docComment('DEFAULT ${m.defaultValue}.', '  '))
+        ..write('  $dartType ${m.key};\n\n');
+      parameters.add('this.${m.key} = $literal');
+      arguments.write('      ${m.key}: switch ($field) { final \$f? => '
+          '${from(m.type, r'$f', context)}, _ => $literal },\n');
+      values.write('    \$m[$asn1Name] = ${to(m.type, 'this.${m.key}', context)};\n');
+    } else {
+      if (m.defaultValue != null) {
+        fields.write(_docComment(
+            'DEFAULT ${m.defaultValue}: null stands for it, in a value to encode.', '  '));
+      }
+      fields.write('  $dartType? ${m.key};\n\n');
+      parameters.add('this.${m.key}');
+      // A DEFAULT that is absent is given with its value.
+      final read = m.defaultValue != null ? field : 'Asn1Codec.present($_e, $asn1Name)';
+      arguments.write('      ${m.key}: switch ($read) { '
+          'final \$f? => ${from(m.type, r'$f', context)}, _ => null },\n');
+      values.write('    if (this.${m.key} case final \$f?) '
+          '\$m[$asn1Name] = ${to(m.type, r'$f', context)};\n');
+    }
+  }
+
+  /// The field with the value of a component as it was decoded, for the class [name].
+  void _structDecoded(_StructParts parts, _Member m, String name) {
+    final field = '$_e.field(${_quoted(m.name)})';
+    final asn1Name = _quoted(m.name);
+    var decoded = 'Asn1Element';
+    var what = 'with the type the object set of the schema gives for it';
+    var read = '$field?.definedValue';
+    switch (m.decodedKind) {
+      case _DecodedKind.list:
+        decoded = 'List<Asn1Element?>';
+        read = 'switch (Asn1Codec.present($_e, $asn1Name)) { '
+            'final \$f? => Asn1Codec.decodedItems(\$f), _ => null }';
+      case _DecodedKind.typed:
+        final decodedContext = '$name${_dartName(m.decodedKey)}';
+        decoded = text(m.decodedType, decodedContext);
+        what = 'with the type the schema says it contains';
+        read = 'switch ($field?.definedValue) { final \$f? => '
+            '${from(m.decodedType, r'$f', decodedContext)}, _ => null }';
+      default:
+        break;
+    }
+    parts.fields
+      ..write(_docComment(
+          'The value in [${m.key}] as it was when this value was decoded, $what. Null if '
+              'there is none, or if the value was not decoded. It is not used to encode.',
+          '  '))
+      ..write('  $decoded? ${m.decodedKey};\n\n');
+    parts.parameters.add('this.${m.decodedKey}');
+    parts.arguments.write('      ${m.decodedKey}: $read,\n');
   }
 
   String choiceClass(Asn1Type type, _Entry entry, String? schemaName) {
