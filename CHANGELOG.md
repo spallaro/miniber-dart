@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- `Asn1Schema.parse` reads the assignment written on the same line after one that is skipped:
+  in `T{X Y} ::= INTEGER U ::= BOOLEAN`, `U` was lost, with a warning about an information
+  object named `INTEGER`.
+- `Asn1Schema.parse` reads an object whose class has a `WITH SYNTAX` with an optional group that
+  begins with a field, when the group is not there: with
+  `WITH SYNTAX { [&Type] IDENTIFIED BY &id }`, the object `{ IDENTIFIED BY 4 }` was skipped with
+  a warning.
+- A bracket that is not closed in an assignment that is skipped gives an error that says which
+  bracket and where, as in `"(" is not closed.`, not `Module M has no END.`
+
 ## 4.7.1
 
 - `fromXml` checks the XML declaration: the version, which must be `1.0`, then the encoding and

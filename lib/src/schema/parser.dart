@@ -853,7 +853,7 @@ class _Parser {
           } while (_accept(','));
         }
       } else {
-        _parseDefinedSyntax(objectClass.syntax!, result);
+        _parseDefinedSyntax(objectClass.syntax!, result, null);
       }
       _expect('}');
       final missing = objectClass.fields.find((f) => !f.canBeAbsent && result.get(f.name) == null);
@@ -866,8 +866,11 @@ class _Parser {
     }
   }
 
-  void _parseDefinedSyntax(List<Asn1SyntaxItem> items, Asn1Object result) {
-    for (final item in items) {
+  /// Reads an object as the items of the WITH SYNTAX say. [after] is the word that comes after
+  /// the items, null if there is none or it is not a word.
+  void _parseDefinedSyntax(List<Asn1SyntaxItem> items, Asn1Object result, String? after) {
+    for (var i = 0; i < items.length; i++) {
+      final item = items[i];
       if (item.literal != null) {
         final t = _peek();
         if (!_isLiteral(t, item.literal!)) {
@@ -876,19 +879,26 @@ class _Parser {
         _pos++;
       } else if (item.field != null) {
         _addSetting(result, result.objectClass.getField(item.field!)!);
-      } else if (_groupStarts(item.group!)) {
-        _parseDefinedSyntax(item.group!, result);
+      } else {
+        final next = i + 1 < items.length ? items[i + 1].literal : after;
+        if (_groupStarts(item.group!, next)) {
+          _parseDefinedSyntax(item.group!, result, next);
+        }
       }
     }
   }
 
-  /// True if what comes next is the beginning of the optional group.
-  bool _groupStarts(List<Asn1SyntaxItem> group) {
+  /// True if what comes next is the beginning of the optional group. A group that begins with a
+  /// field is not there when what comes next is the word that comes after it.
+  bool _groupStarts(List<Asn1SyntaxItem> group, String? after) {
     for (final item in group) {
       if (item.group == null) {
-        return item.literal != null ? _isLiteral(_peek(), item.literal!) : !_peek().isText('}');
+        if (item.literal != null) {
+          return _isLiteral(_peek(), item.literal!);
+        }
+        return !_peek().isText('}') && (after == null || !_isLiteral(_peek(), after));
       }
-      if (_groupStarts(item.group!)) {
+      if (_groupStarts(item.group!, after)) {
         return true;
       }
     }
@@ -1359,28 +1369,39 @@ class _Parser {
   /// holding the next "::=" at nesting level 0, or the END of the module.
   void _skipToNextAssignment(int start) {
     final tokens = _tokens;
-    var depth = 0;
+    final brackets = _OpenBrackets();
     var ownAssignment = -1;
     for (var i = start; i < tokens.length; i++) {
       final t = tokens[i];
       if (t.kind == _TokenKind.endOfText) {
+        _failIfOpen(brackets);
         _pos = i;
         return;
       }
-      if (_opensBracket(t)) {
-        depth++;
-      } else if (_closesBracket(t)) {
-        depth = math.max(0, depth - 1);
-      } else if (depth == 0 && t.isText('END') && ownAssignment >= 0) {
+      if (brackets.take(t) || brackets.open.isNotEmpty) {
+        continue;
+      }
+      if (t.isText('END') && ownAssignment >= 0) {
         _pos = i;
         return;
-      } else if (depth == 0 && t.isText('::=')) {
-        if (ownAssignment >= 0) {
-          _pos = _leftSideStart(i, ownAssignment);
-          return;
-        }
-        ownAssignment = i;
       }
+      if (!t.isText('::=')) {
+        continue;
+      }
+      if (ownAssignment >= 0) {
+        _pos = _leftSideStart(i, ownAssignment);
+        return;
+      }
+      ownAssignment = i;
+    }
+  }
+
+  /// Throws the error of a bracket that is not closed at the end of the text, if there is one:
+  /// the module would seem to have no END, and what is wrong is the bracket.
+  void _failIfOpen(_OpenBrackets brackets) {
+    if (brackets.open.isNotEmpty) {
+      final notClosed = brackets.notClosed ?? brackets.open.first;
+      throw _error('$notClosed is not closed.', notClosed);
     }
   }
 
@@ -1389,6 +1410,19 @@ class _Parser {
 
   /// True for "}", ")" or "]".
   static bool _closesBracket(_Token t) => t.isText('}') || t.isText(')') || t.isText(']');
+
+  /// True if the word at [k], before the type or the class that comes before the "::=" at
+  /// [assignment], is the name of that assignment and not the end of the one passed over: a
+  /// value reference, or the name of a set, which has "{" after its "::=".
+  bool _isLeftSideName(int k, int assignment) {
+    final name = _tokens[k];
+    if (name.isValueReference) {
+      return true;
+    }
+    return name.isTypeReference &&
+        assignment + 1 < _tokens.length &&
+        _tokens[assignment + 1].isText('{');
+  }
 
   /// Where the assignment with its "::=" at the given position starts, after the one being
   /// skipped, which has its "::=" at ownAssignment.
@@ -1409,9 +1443,7 @@ class _Parser {
       pos = lineStart;
     } else {
       // Same line as the skipped assignment: "name Type ::=" or "Name ::=".
-      pos = k > ownAssignment + 1 &&
-              tokens[k].isTypeReference &&
-              tokens[k - 1].kind == _TokenKind.identifier
+      pos = k > ownAssignment + 1 && tokens[k].isTypeReference && _isLeftSideName(k - 1, assignment)
           ? k - 1
           : k;
     }
@@ -2280,4 +2312,35 @@ void _nameUnnamed(List<Asn1Component> components) {
     c._name = name;
     names.add(name);
   }
+}
+
+/// The brackets of an assignment that is passed over.
+class _OpenBrackets {
+  /// The brackets that are open.
+  final List<_Token> open = [];
+
+  /// The first one that a bracket of another kind closed.
+  _Token? notClosed;
+
+  /// Follows the token: true if it is a bracket.
+  bool take(_Token t) {
+    if (_Parser._opensBracket(t)) {
+      open.add(t);
+      return true;
+    }
+    if (!_Parser._closesBracket(t)) {
+      return false;
+    }
+    if (open.isNotEmpty) {
+      final opening = open.removeLast();
+      if (notClosed == null && !_closes(opening, t)) {
+        notClosed = opening;
+      }
+    }
+    return true;
+  }
+
+  /// True if the closing bracket is the one of the opening bracket.
+  static bool _closes(_Token opening, _Token closing) =>
+      closing.isText(opening.text == '{' ? '}' : (opening.text == '(' ? ')' : ']'));
 }
