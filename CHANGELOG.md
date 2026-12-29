@@ -11,6 +11,9 @@
   a warning.
 - A bracket that is not closed in an assignment that is skipped gives an error that says which
   bracket and where, as in `"(" is not closed.`, not `Module M has no END.`
+- `fromXml` refuses a character reference with a number too large for an integer, as
+  `&#18446744073709551681;`: outside the web, the number went around and the reference was read
+  as a character, here `A`.
 
 ## 4.7.1
 

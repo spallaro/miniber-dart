@@ -61,7 +61,6 @@ class _NotInterpreted implements _Asn1Constraint {
   const _NotInterpreted();
 
   @override
-  @override
   _Answer test(Object? value, bool alphabet, _Context context) => _Answer.unknown;
 }
 

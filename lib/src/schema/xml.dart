@@ -417,7 +417,8 @@ String? _xmlCharacterReference(String name) {
   var code = digits.isEmpty ? -1 : 0;
   for (var i = 0; i < digits.length && code >= 0; i++) {
     final digit = _tryNumber(digits, i, 1, radix);
-    code = digit == null ? -1 : code * radix + digit;
+    // Beyond the last character already: more digits would only go around the int.
+    code = digit == null || code > 0x10ffff ? -1 : code * radix + digit;
   }
   return _isXmlCharacter(code) ? String.fromCharCode(code) : null;
 }
