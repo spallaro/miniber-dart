@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 4.8.0
 
 - `Asn1Schema.parse` reads the assignment written on the same line after one that is skipped:
   in `T{X Y} ::= INTEGER U ::= BOOLEAN`, `U` was lost, with a warning about an information
